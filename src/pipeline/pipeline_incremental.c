@@ -744,6 +744,117 @@ bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left
     return equal;
 }
 
+/* Name the first manifest row the two snapshots disagree on, so a
+ * semantic_inputs_changed abort can be attributed to a concrete input. */
+void cbm_pipeline_log_manifest_diff(const cbm_file_hash_t *baseline, int baseline_count,
+                                    const cbm_file_hash_t *fresh, int fresh_count) {
+    char counts[CBM_SZ_64];
+    (void)snprintf(counts, sizeof(counts), "%d/%d", baseline_count, fresh_count);
+    for (int i = 0; i < baseline_count; i++) {
+        const cbm_file_hash_t *match = NULL;
+        for (int j = 0; baseline[i].rel_path && j < fresh_count; j++) {
+            if (fresh[j].rel_path && strcmp(baseline[i].rel_path, fresh[j].rel_path) == 0) {
+                match = &fresh[j];
+                break;
+            }
+        }
+        if (!match) {
+            cbm_log_warn("pipeline.manifest_diff", "kind", "missing_in_fresh", "path",
+                         baseline[i].rel_path ? baseline[i].rel_path : "?", "counts", counts);
+            return;
+        }
+        if (baseline[i].sha256 && match->sha256 && strcmp(baseline[i].sha256, match->sha256) != 0) {
+            cbm_log_warn("pipeline.manifest_diff", "kind", "content_changed", "path",
+                         baseline[i].rel_path, "counts", counts);
+            return;
+        }
+    }
+    for (int j = 0; j < fresh_count; j++) {
+        bool found = false;
+        for (int i = 0; fresh[j].rel_path && i < baseline_count; i++) {
+            if (baseline[i].rel_path && strcmp(baseline[i].rel_path, fresh[j].rel_path) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            cbm_log_warn("pipeline.manifest_diff", "kind", "new_in_fresh", "path",
+                         fresh[j].rel_path ? fresh[j].rel_path : "?", "counts", counts);
+            return;
+        }
+    }
+    cbm_log_warn("pipeline.manifest_diff", "kind", "none_found", "counts", counts);
+}
+
+/* A background job (watcher, auto-index) runs while the tree keeps changing,
+ * so a long run on a live tree would otherwise never publish: every
+ * snapshot taken at the start is stale by the end and the abort repeats.
+ * When the two snapshots hold the same rows and differ ONLY in the content of
+ * ordinary source files (never the config/Git/include rows or a control file
+ * that shapes discovery), the baseline row is what the stored generation
+ * records: it makes the next incremental run see the drifted file as changed
+ * (stored mtime/size/hash are the older ones) instead of losing the edit.
+ * Returns true after rewriting the drifted rows of `fresh` to the baseline's;
+ * false (nothing modified) when anything else differs. */
+bool cbm_pipeline_manifest_adopt_source_drift(const cbm_file_hash_t *baseline, int baseline_count,
+                                              cbm_file_hash_t *fresh, int fresh_count,
+                                              int *drifted_out, const char **first_path_out) {
+    if (!baseline || !fresh || baseline_count != fresh_count || baseline_count <= 0) {
+        return false;
+    }
+    int drifted = 0;
+    for (int i = 0; i < baseline_count; i++) {
+        const char *rel = baseline[i].rel_path;
+        if (!rel || !fresh[i].rel_path || !baseline[i].sha256 || !fresh[i].sha256 ||
+            strcmp(rel, fresh[i].rel_path) != 0) {
+            return false;
+        }
+        if (strcmp(baseline[i].sha256, fresh[i].sha256) == 0) {
+            continue;
+        }
+        const char *slash = strrchr(rel, '/');
+        char dir[CBM_SZ_4K];
+        size_t dir_len = slash ? (size_t)(slash - rel) : 0;
+        if (dir_len >= sizeof(dir)) {
+            return false;
+        }
+        memcpy(dir, rel, dir_len);
+        dir[dir_len] = '\0';
+        if (semantic_manifest_is_virtual_path(rel) ||
+            semantic_manifest_control_name(dir, slash ? slash + 1 : rel)) {
+            return false;
+        }
+        drifted++;
+    }
+    if (drifted == 0) {
+        return false;
+    }
+    const char *first = NULL;
+    for (int i = 0; i < baseline_count; i++) {
+        if (strcmp(baseline[i].sha256, fresh[i].sha256) == 0) {
+            continue;
+        }
+        char *sha = strdup(baseline[i].sha256);
+        if (!sha) {
+            return false; /* rows already adopted stay consistent: baseline values */
+        }
+        free((void *)fresh[i].sha256);
+        fresh[i].sha256 = sha;
+        fresh[i].mtime_ns = baseline[i].mtime_ns;
+        fresh[i].size = baseline[i].size;
+        if (!first) {
+            first = fresh[i].rel_path;
+        }
+    }
+    if (drifted_out) {
+        *drifted_out = drifted;
+    }
+    if (first_path_out) {
+        *first_path_out = first;
+    }
+    return true;
+}
+
 /* Frozen manifests use the same rows and source controls, but never ambient
  * config/Git refresh, parallel hashing, or non-cancellable qsort. */
 static int frozen_manifest_seed(semantic_manifest_builder_t *builder, cbm_pipeline_t *p) {

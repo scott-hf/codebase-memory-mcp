@@ -4160,10 +4160,25 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
                                                         manifest, manifest_count)
                   : cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
                                                           manifest, manifest_count);
+    if (!manifests_equal && !p->frozen && p->background) {
+        /* A live tree keeps moving while a long background run works; accept
+         * the run when only ordinary source content drifted and publish the
+         * baseline rows, so the next incremental run re-reads those files. */
+        int drifted = 0;
+        const char *first_path = NULL;
+        if (cbm_pipeline_manifest_adopt_source_drift(baseline_manifest, baseline_count, manifest,
+                                                     manifest_count, &drifted, &first_path)) {
+            cbm_log_info("pipeline.source_drift_tolerated", "files", itoa_buf(drifted), "first",
+                         first_path ? first_path : "");
+            manifests_equal = true;
+        }
+    }
     if (!manifests_equal) {
         if (p->frozen)
             p->frozen->failure = CBM_PIPELINE_FROZEN_INPUT_CHANGED;
         cbm_log_warn("pipeline.abort", "reason", "semantic_inputs_changed");
+        cbm_pipeline_log_manifest_diff(baseline_manifest, baseline_count, manifest,
+                                       manifest_count);
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
         free(db_dir);
         free(db_path);
