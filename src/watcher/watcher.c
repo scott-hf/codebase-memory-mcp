@@ -163,6 +163,8 @@ struct cbm_watcher {
  * continuous writes, a project never falls more than one rebuild plus five
  * minutes behind. */
 #define INDEX_COOLDOWN_FACTOR 3
+/* Cap on that cooldown for tree-polled (non-git) roots. */
+#define TREE_COOLDOWN_MAX_MS 10000
 
 /* Stale-root pruning (#286): a watched project whose root directory stays
  * missing is pruned — its cached DB is deleted and the watch entry removed.
@@ -1763,6 +1765,12 @@ static void poll_project(const char *key, void *val, void *ud) {
                 cbm_watcher_success_delay_ms(s->interval_ms, (anchor_ns - index_start) / US_PER_MS);
             if (tree_catch_up) {
                 delay_ms = s->interval_ms;
+            } else if (!s->is_git && s->tree_poll && delay_ms > TREE_COOLDOWN_MAX_MS) {
+                /* A tree-polled (non-git) root has no other change signal, so a
+                 * 3x-duration wait (up to 5 min) makes edits look ignored. A
+                 * short cap keeps the load bound and the edit latency small. */
+                delay_ms = TREE_COOLDOWN_MAX_MS > s->interval_ms ? TREE_COOLDOWN_MAX_MS
+                                                                  : s->interval_ms;
             }
             if (delay_ms > s->interval_ms) {
                 cbm_log_info("watcher.cooldown", "project", s->project_name, "delay_ms",

@@ -20,6 +20,7 @@
 #include "foundation/secure_random.h"
 #include "foundation/sha256.h"
 #include "mcp/index_supervisor.h"
+#include "mcp/mcp.h"
 #include "store/store.h"
 #include "ui/config.h"
 #include "ui/embedded_assets.h"
@@ -314,6 +315,10 @@ static int host_watcher_index(const char *project_name, const char *root_path, v
     return host && host->application
                ? cbm_daemon_application_watcher_index(project_name, root_path, host->application)
                : -1;
+}
+
+static bool host_pin_watch(void *application, const char *project, const char *root) {
+    return cbm_daemon_application_pin_watch(application, project, root);
 }
 
 static int host_ui_index(void *opaque, const char *root_path, const char *project_name) {
@@ -633,6 +638,14 @@ static bool host_state_prepare(host_state_t *host, const cbm_daemon_ipc_endpoint
     host->application = cbm_daemon_application_new(&application_config);
     if (host->application && host->permanent) {
         cbm_daemon_application_set_permanent(host->application, true);
+    }
+    if (host->application && host->watcher && cbm_config_watch_non_git(host->runtime_config)) {
+        char registered_count[CBM_SZ_32];
+        snprintf(registered_count, sizeof(registered_count), "%d",
+                 cbm_mcp_watch_indexed_non_git(
+                     host_pin_watch, host->application,
+                     cbm_config_get(host->runtime_config, "watch_non_git_projects", "")));
+        cbm_log_info("watcher.non_git_registered", "projects", registered_count);
     }
     if (!host->project_locks || !host->application) {
         return false;

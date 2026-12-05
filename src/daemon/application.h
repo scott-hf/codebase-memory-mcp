@@ -107,6 +107,10 @@ cbm_daemon_application_t *cbm_daemon_application_new(const cbm_daemon_applicatio
  * stop/drain paths latch it stopping. */
 void cbm_daemon_application_set_permanent(cbm_daemon_application_t *application, bool permanent);
 
+/* watch_non_git: daemon-owned watch (no session) for an already-indexed project. */
+bool cbm_daemon_application_pin_watch(cbm_daemon_application_t *application, const char *project,
+                                      const char *root);
+
 /* Cancel and reap all daemon-owned operations within timeout_ms. Normal final
  * client shutdown calls this before watcher/store teardown. Idempotent. */
 bool cbm_daemon_application_shutdown(cbm_daemon_application_t *application, uint32_t timeout_ms);

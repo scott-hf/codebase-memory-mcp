@@ -3171,6 +3171,75 @@ static void add_project_record_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
 
 /* list_projects: scan cache directory for .db files.
  * Each project is a single .db file — no central registry needed. */
+/* watch_non_git: a non-git tree has no session whose cwd names it, and detached
+ * one-shot index runs (the HF gateway) never subscribe a watch, so the daemon would
+ * never poll those indexes. At daemon start, register every already-indexed project
+ * whose root exists and has no .git entry; the tree-poll watcher then refreshes it.
+ * Git projects stay session-driven. Returns the number registered. */
+/* True when `name` is a whole comma-separated token of `csv` (empty csv = no allowlist). */
+static bool csv_has_token(const char *csv, const char *name) {
+    size_t n = strlen(name);
+    const char *p = csv;
+    while (p && *p) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        while (len > 0 && *p == ' ') {
+            p++;
+            len--;
+        }
+        while (len > 0 && p[len - 1] == ' ') {
+            len--;
+        }
+        if (len == n && strncmp(p, name, n) == 0) {
+            return true;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+int cbm_mcp_watch_indexed_non_git(bool (*watch_fn)(void *ctx, const char *project, const char *root),
+                                  void *ctx, const char *allow_csv) {
+    if (!watch_fn) {
+        return 0;
+    }
+    bool allow_only = allow_csv && allow_csv[0];
+    char dir_path[CBM_SZ_1K];
+    cache_dir(dir_path, sizeof(dir_path));
+    cbm_dir_t *d = cbm_opendir(dir_path);
+    if (!d) {
+        return 0;
+    }
+    int registered = 0;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(d)) != NULL) {
+        if (!cbm_is_project_index_db(entry->name)) {
+            continue;
+        }
+        char full_path[CBM_SZ_2K];
+        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, entry->name);
+        int64_t size_bytes = cbm_file_size(full_path);
+        if (size_bytes < 0) {
+            continue;
+        }
+        mcp_project_record_t record = {0};
+        if (read_project_record_identity(dir_path, entry->name, size_bytes, &record) ==
+            PROJECT_RECORD_OK) {
+            char git_path[CBM_SZ_2K];
+            if (record.name && record.root_path && cbm_is_dir(record.root_path) &&
+                (!allow_only || csv_has_token(allow_csv, record.name))) {
+                snprintf(git_path, sizeof(git_path), "%s/.git", record.root_path);
+                if (!cbm_file_exists(git_path) && watch_fn(ctx, record.name, record.root_path)) {
+                    registered++;
+                }
+            }
+        }
+        project_record_clear(&record);
+    }
+    cbm_closedir(d);
+    return registered;
+}
+
 static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
     bool metadata_only = false;
     yyjson_doc *args_doc = args ? yyjson_read(args, strlen(args), 0) : NULL;

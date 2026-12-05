@@ -108,6 +108,9 @@ struct cbm_daemon_application_watch {
     bool has_doc_candidates;
     bool doc_candidates;
     size_t subscribers;
+    /* watch_non_git: registered by the daemon itself at start (no owning session),
+     * so it behaves like a permanent daemon's watch even in a session-scoped one. */
+    bool pinned;
     cbm_daemon_application_watch_t *next;
 };
 
@@ -3804,6 +3807,41 @@ static void application_session_close(void *context,
     free(session);
 }
 
+bool cbm_daemon_application_pin_watch(cbm_daemon_application_t *application, const char *project,
+                                      const char *root) {
+    if (!application || !application->watcher || !project || !project[0] || !root || !root[0]) {
+        return false;
+    }
+    cbm_mutex_lock(&application->mutex);
+    bool ok = false;
+    if (!application->stopping && !application_watches_disabled_locked(application) &&
+        application_regular_db_exists(project)) {
+        cbm_daemon_application_watch_t *watch = application_find_watch_locked(application, project);
+        if (watch) {
+            ok = application_watch_root_matches(watch->root, root);
+        } else {
+            watch = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*watch));
+            if (watch) {
+                watch->project = strdup(project);
+                watch->root = strdup(root);
+            }
+            if (watch && watch->project && watch->root &&
+                cbm_watcher_watch(application->watcher, project, root)) {
+                watch->pinned = true;
+                watch->next = application->watches;
+                application->watches = watch;
+                ok = true;
+            } else if (watch) {
+                free(watch->project);
+                free(watch->root);
+                cbm_free(CBM_MEM_CLASS_OTHER, watch);
+            }
+        }
+    }
+    cbm_mutex_unlock(&application->mutex);
+    return ok;
+}
+
 void cbm_daemon_application_set_permanent(cbm_daemon_application_t *application, bool permanent) {
     if (!application) {
         return;
@@ -4349,7 +4387,7 @@ static void application_watch_encode_index_args_locked(const cbm_daemon_applicat
 static bool application_permanent_watch_orphaned_locked(cbm_daemon_application_t *application,
                                                         const cbm_daemon_application_watch_t *watch,
                                                         const char *project_key) {
-    return application->permanent && watch->subscribers == 0 &&
+    return (application->permanent || watch->pinned) && watch->subscribers == 0 &&
            !application_find_active_job_locked(application, project_key) &&
            !application_regular_db_exists(watch->project);
 }
@@ -4375,7 +4413,7 @@ static cbm_daemon_application_job_t *application_background_index_admit(
     }
     bool watch_live = !require_live_watch ||
                       (watch && application_watch_root_matches(watch->root, canonical_root) &&
-                       (watch->subscribers > 0 || application->permanent));
+                       (watch->subscribers > 0 || application->permanent || watch->pinned));
     if (require_live_watch && watch_live) {
         application_watch_encode_index_args_locked(watch, document, root, args);
     }
@@ -4394,7 +4432,7 @@ static cbm_daemon_application_job_t *application_background_index_admit(
             subscribe_status = APPLICATION_JOB_SUBSCRIBE_ALLOCATION_FAILED;
             application_job_unsubscribe_locked(job);
             job = NULL;
-        } else if (application->permanent) {
+        } else if (application->permanent || watch->pinned) {
             /*
              * The ordinary subscription acquired above is retained as daemon
              * ownership. This allows the physical watcher to run indexing even

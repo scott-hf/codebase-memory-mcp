@@ -2733,6 +2733,72 @@ TEST(tool_list_projects_empty_cache_returns_wellformed_empty_page) {
     PASS();
 }
 
+typedef struct {
+    char names[8][64];
+    int count;
+} watch_non_git_probe_t;
+
+static bool watch_non_git_probe_fn(void *ctx, const char *project, const char *root) {
+    (void)root;
+    watch_non_git_probe_t *probe = ctx;
+    if (probe->count < 8) {
+        snprintf(probe->names[probe->count], sizeof(probe->names[0]), "%s", project);
+        probe->count++;
+    }
+    return true;
+}
+
+static bool watch_non_git_probe_has(const watch_non_git_probe_t *probe, const char *name) {
+    for (int i = 0; i < probe->count; i++) {
+        if (strcmp(probe->names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* watch_non_git: the daemon registers already-indexed non-git roots at start.
+ * Git roots and missing roots are skipped; the allowlist narrows the set. */
+TEST(watch_indexed_non_git_registers_only_non_git_and_honours_allowlist) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "cbm-watch-nongit"));
+    char plain_root[CBM_SZ_1K];
+    char other_root[CBM_SZ_1K];
+    char git_root[CBM_SZ_1K];
+    char git_marker[CBM_SZ_2K];
+    char db_path[CBM_SZ_2K];
+    snprintf(plain_root, sizeof(plain_root), "%s/plain", cache.path);
+    snprintf(other_root, sizeof(other_root), "%s/other", cache.path);
+    snprintf(git_root, sizeof(git_root), "%s/gitroot", cache.path);
+    snprintf(git_marker, sizeof(git_marker), "%s/.git", git_root);
+    ASSERT_EQ(cbm_mkdir(plain_root), 0);
+    ASSERT_EQ(cbm_mkdir(other_root), 0);
+    ASSERT_EQ(cbm_mkdir(git_root), 0);
+    ASSERT_EQ(cbm_mkdir(git_marker), 0);
+    snprintf(db_path, sizeof(db_path), "%s/ng-plain.db", cache.path);
+    ASSERT_TRUE(mcp_make_valid_project_store_at(db_path, "ng-plain", plain_root));
+    snprintf(db_path, sizeof(db_path), "%s/ng-other.db", cache.path);
+    ASSERT_TRUE(mcp_make_valid_project_store_at(db_path, "ng-other", other_root));
+    snprintf(db_path, sizeof(db_path), "%s/ng-git.db", cache.path);
+    ASSERT_TRUE(mcp_make_valid_project_store_at(db_path, "ng-git", git_root));
+    snprintf(db_path, sizeof(db_path), "%s/ng-gone.db", cache.path);
+    ASSERT_TRUE(mcp_make_valid_project_store_at(db_path, "ng-gone", "/nonexistent-cbm-root"));
+
+    watch_non_git_probe_t all = {0};
+    int all_count = cbm_mcp_watch_indexed_non_git(watch_non_git_probe_fn, &all, "");
+    watch_non_git_probe_t only = {0};
+    int only_count = cbm_mcp_watch_indexed_non_git(watch_non_git_probe_fn, &only, " ng-plain , x");
+    bool all_ok = all_count == 2 && watch_non_git_probe_has(&all, "ng-plain") &&
+                  watch_non_git_probe_has(&all, "ng-other") &&
+                  !watch_non_git_probe_has(&all, "ng-git") &&
+                  !watch_non_git_probe_has(&all, "ng-gone");
+    bool only_ok = only_count == 1 && watch_non_git_probe_has(&only, "ng-plain");
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    ASSERT_TRUE(all_ok);
+    ASSERT_TRUE(only_ok);
+    PASS();
+}
+
 TEST(tool_get_graph_schema_empty) {
     cbm_mcp_server_t *srv = setup_mcp_with_data();
 
@@ -29040,6 +29106,7 @@ SUITE(mcp) {
     /* Tool handlers */
     RUN_TEST(tool_list_projects_empty);
     RUN_TEST(tool_list_projects_empty_cache_returns_wellformed_empty_page);
+    RUN_TEST(watch_indexed_non_git_registers_only_non_git_and_honours_allowlist);
     RUN_TEST(tool_get_graph_schema_empty);
     RUN_TEST(tool_unknown_tool);
     RUN_TEST(tool_compare_graphs_registered_issue525);

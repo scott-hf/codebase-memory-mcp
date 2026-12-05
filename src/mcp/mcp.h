@@ -207,6 +207,10 @@ void cbm_mcp_server_set_config(cbm_mcp_server_t *srv, struct cbm_config *cfg);
 bool cbm_mcp_server_set_session_context(cbm_mcp_server_t *srv, const char *session_root,
                                         const char *allowed_root);
 
+/* watch_non_git daemon start: register every indexed non-git project with the watcher. */
+int cbm_mcp_watch_indexed_non_git(bool (*watch_fn)(void *ctx, const char *project, const char *root),
+                                  void *ctx, const char *allow_csv);
+
 /* Read-only session context accessors. Returned strings are owned by srv. */
 const char *cbm_mcp_server_session_root(const cbm_mcp_server_t *srv);
 const char *cbm_mcp_server_session_project(const cbm_mcp_server_t *srv);
