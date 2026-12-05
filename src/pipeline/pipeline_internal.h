@@ -1762,6 +1762,15 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
 void cbm_pipeline_free_semantic_manifest(cbm_file_hash_t *manifest, int count);
 bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left_count,
                                            const cbm_file_hash_t *right, int right_count);
+/* Background-job tolerance: when `fresh` differs from `baseline` only in the
+ * content of ordinary source files, rewrite those rows to the baseline's and
+ * return true (see pipeline_incremental.c). */
+bool cbm_pipeline_manifest_adopt_source_drift(const cbm_file_hash_t *baseline, int baseline_count,
+                                              cbm_file_hash_t *fresh, int fresh_count,
+                                              int *drifted_out, const char **first_path_out);
+/* Log the first row on which two manifests differ (diagnostic for aborts). */
+void cbm_pipeline_log_manifest_diff(const cbm_file_hash_t *baseline, int baseline_count,
+                                    const cbm_file_hash_t *fresh, int fresh_count);
 /* Re-run discovery and hash its exact semantic inputs. Used at the publication
  * boundary so late additions/deletions cannot escape a frozen file list. */
 int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *project,

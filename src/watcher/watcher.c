@@ -36,6 +36,7 @@
 #include "foundation/subprocess.h"
 #include "pipeline/artifact.h" /* CBM_ARTIFACT_DIR: the indexer's own output directory */
 #include "discover/discover.h" /* cbm_discover: the non-git tree signature (#1948) */
+#include "discover/userconfig.h" /* the root's extension map shapes what discovery lists */
 #ifdef _WIN32
 #include "foundation/win_utf8.h"
 #define WIN32_LEAN_AND_MEAN
@@ -941,7 +942,18 @@ static bool tree_signature(const char *root_path, uint64_t *sig_out, int *count_
     cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
     cbm_file_info_t *files = NULL;
     int count = 0;
-    if (cbm_discover(root_path, &opts, &files, &count) != 0) {
+    /* Discover with the root's own extension map (.codebase-memory.json), as
+     * the indexer does: without it a tree whose sources use a mapped
+     * extension (e.g. .as parsed as c++) lists only its other files, so an
+     * edit to a source never changes the signature. The config digests are
+     * folded in below so editing the map itself also triggers a reindex. */
+    cbm_userconfig_t *userconfig = cbm_userconfig_load_with_source(root_path);
+    const cbm_userconfig_t *previous = cbm_get_user_lang_config();
+    cbm_set_user_lang_config(userconfig);
+    int discover_rc = cbm_discover(root_path, &opts, &files, &count);
+    cbm_set_user_lang_config(previous);
+    if (discover_rc != 0) {
+        cbm_userconfig_free(userconfig);
         return false;
     }
     if (count > 1) {
@@ -953,6 +965,13 @@ static bool tree_signature(const char *root_path, uint64_t *sig_out, int *count_
         h = sig_fold(h, &files[i].size, sizeof(files[i].size));
         h = sig_fold(h, &files[i].mtime_ns, sizeof(files[i].mtime_ns));
     }
+    if (userconfig) {
+        h = sig_fold(h, userconfig->global_source_sha256,
+                     strlen(userconfig->global_source_sha256) + SKIP_ONE);
+        h = sig_fold(h, userconfig->project_source_sha256,
+                     strlen(userconfig->project_source_sha256) + SKIP_ONE);
+    }
+    cbm_userconfig_free(userconfig);
     cbm_discover_free(files, count);
     *sig_out = h ? h : 1;
     *count_out = count;
@@ -1728,6 +1747,10 @@ static void poll_project(const char *key, void *val, void *ud) {
                  s->is_git ? "git" : "tree");
     int delay_ms = -1;            /* < 0: use the failure-backoff cadence below */
     int64_t anchor_ns = ctx->now; /* success re-anchors to when the index finished */
+    /* The catch-up reindex of a tree-polled root (last_tree_sig still 0) runs
+     * only because nothing records which tree the DB holds; it must not buy
+     * the 3x-duration cooldown, or the first real edit waits behind it. */
+    bool tree_catch_up = !s->is_git && s->tree_poll && s->last_tree_sig == 0;
     if (ctx->w->index_fn) {
         int64_t index_start = now_ns();
         int rc = ctx->w->index_fn(s->project_name, s->root_path, ctx->w->user_data);
@@ -1738,6 +1761,9 @@ static void poll_project(const char *key, void *val, void *ud) {
             anchor_ns = now_ns();
             delay_ms =
                 cbm_watcher_success_delay_ms(s->interval_ms, (anchor_ns - index_start) / US_PER_MS);
+            if (tree_catch_up) {
+                delay_ms = s->interval_ms;
+            }
             if (delay_ms > s->interval_ms) {
                 cbm_log_info("watcher.cooldown", "project", s->project_name, "delay_ms",
                              itoa_buf(delay_ms));

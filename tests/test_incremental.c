@@ -3149,6 +3149,61 @@ TEST(tool_delete_and_verify) {
  *  SUITE
  * ══════════════════════════════════════════════════════════════════ */
 
+/* A background run on a live tree publishes when only ordinary source content
+ * drifted during the run (the watch_non_git hot-tree failure), but never when a
+ * semantic input row (config/Git/include rows, control files) moved. */
+static cbm_file_hash_t *drift_rows(const char *const *paths, const char *const *shas, int n) {
+    cbm_file_hash_t *rows = calloc((size_t)n, sizeof(*rows));
+    for (int i = 0; rows && i < n; i++) {
+        rows[i].project = strdup("p");
+        rows[i].rel_path = strdup(paths[i]);
+        rows[i].sha256 = strdup(shas[i]);
+        rows[i].mtime_ns = 100 + i;
+        rows[i].size = 10 + i;
+    }
+    return rows;
+}
+
+TEST(manifest_source_drift_adopted_only_for_source_rows) {
+    const char *paths[] = {CBM_SEMANTIC_INPUT_GIT_CONTEXT, ".cbmignore", "a.as", "sub/b.as"};
+    const char *base_sha[] = {"g", "c", "a1", "b1"};
+    const char *src_sha[] = {"g", "c", "a2", "b1"};
+    const char *cfg_sha[] = {"g2", "c", "a2", "b1"};
+    const char *ctl_sha[] = {"g", "c2", "a1", "b1"};
+
+    cbm_file_hash_t *base = drift_rows(paths, base_sha, 4);
+    cbm_file_hash_t *fresh = drift_rows(paths, src_sha, 4);
+    fresh[2].mtime_ns = 999;
+    int drifted = 0;
+    const char *first = NULL;
+    ASSERT_TRUE(cbm_pipeline_manifest_adopt_source_drift(base, 4, fresh, 4, &drifted, &first));
+    ASSERT_EQ(drifted, 1);
+    ASSERT_STR_EQ(first, "a.as");
+    ASSERT_STR_EQ(fresh[2].sha256, "a1"); /* baseline row is what gets published */
+    ASSERT_EQ(fresh[2].mtime_ns, base[2].mtime_ns);
+    ASSERT_TRUE(cbm_pipeline_semantic_manifests_equal(base, 4, fresh, 4)); /* now exact */
+    cbm_pipeline_free_semantic_manifest(fresh, 4);
+
+    fresh = drift_rows(paths, cfg_sha, 4); /* virtual semantic-input row moved */
+    ASSERT_FALSE(cbm_pipeline_manifest_adopt_source_drift(base, 4, fresh, 4, NULL, NULL));
+    ASSERT_STR_EQ(fresh[2].sha256, "a2"); /* untouched on refusal */
+    cbm_pipeline_free_semantic_manifest(fresh, 4);
+
+    fresh = drift_rows(paths, ctl_sha, 4); /* .cbmignore (control file) moved */
+    ASSERT_FALSE(cbm_pipeline_manifest_adopt_source_drift(base, 4, fresh, 4, NULL, NULL));
+    cbm_pipeline_free_semantic_manifest(fresh, 4);
+
+    fresh = drift_rows(paths, base_sha, 4); /* identical: nothing to adopt */
+    ASSERT_FALSE(cbm_pipeline_manifest_adopt_source_drift(base, 4, fresh, 4, NULL, NULL));
+    cbm_pipeline_free_semantic_manifest(fresh, 4);
+
+    fresh = drift_rows(paths, src_sha, 3); /* a row vanished: not a drift */
+    ASSERT_FALSE(cbm_pipeline_manifest_adopt_source_drift(base, 4, fresh, 3, NULL, NULL));
+    cbm_pipeline_free_semantic_manifest(fresh, 3);
+    cbm_pipeline_free_semantic_manifest(base, 4);
+    PASS();
+}
+
 SUITE(incremental) {
     if (incremental_setup() != 0) {
         printf("  SETUP FAILED — skipping incremental tests (network?)\n");
@@ -3423,6 +3478,7 @@ SUITE(incremental) {
     RUN_TEST(tool_arch_empty_aspects);
 
     /* Phase 41: delete_project real flow (MUST BE LAST) */
+    RUN_TEST(manifest_source_drift_adopted_only_for_source_rows);
     RUN_TEST(tool_delete_and_verify);
 
     incremental_teardown();

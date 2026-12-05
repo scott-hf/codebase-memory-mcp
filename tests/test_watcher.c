@@ -2650,6 +2650,42 @@ TEST(watcher_non_git_opt_in_detects_edit_add_delete_issue1948) {
     PASS();
 }
 
+/* The tree signature must list files the way the indexer does, including the
+ * root's own extension map: a source with a mapped extension (.as -> c++ via
+ * .codebase-memory.json) is invisible to default discovery, so editing it
+ * never changed the signature and a watch_non_git root silently stayed stale. */
+TEST(watcher_non_git_opt_in_honours_root_extension_map) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_ng_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    th_write_file(TH_PATH(tmpdir, ".codebase-memory.json"),
+                  "{\"extra_extensions\": {\".as\": \"c++\"}}\n");
+    th_write_file(TH_PATH(tmpdir, "Actor.as"), "void Alpha()\n{\n}\n");
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_set_poll_non_git(w, true);
+    cbm_watcher_watch(w, "ng-ext", tmpdir);
+    index_call_count = 0;
+
+    cbm_watcher_poll_once(w);               /* baseline */
+    ASSERT_EQ(nongit_poll(w, "ng-ext"), 1); /* catch-up */
+    ASSERT_EQ(nongit_poll(w, "ng-ext"), 0);
+    th_append_file(TH_PATH(tmpdir, "Actor.as"), "void Beta()\n{\n}\n");
+    ASSERT_EQ(nongit_poll(w, "ng-ext"), 1); /* edit of a mapped-extension source */
+    ASSERT_EQ(nongit_poll(w, "ng-ext"), 0);
+    th_write_file(TH_PATH(tmpdir, ".codebase-memory.json"),
+                  "{\"extra_extensions\": {\".as\": \"c++\", \".xx\": \"c\"}}\n");
+    ASSERT_EQ(nongit_poll(w, "ng-ext"), 1); /* editing the map itself */
+    ASSERT_EQ(index_call_count, 3);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_rmtree(tmpdir);
+    PASS();
+}
+
 /* Simulates the daemon's index worker writing cbm's own output under the root
  * on every successful reindex (the artifact re-export of #1953). */
 static int own_output_index_callback(const char *name, const char *path, void *ud) {
@@ -4217,6 +4253,7 @@ SUITE(watcher) {
     RUN_TEST(watcher_non_git_opt_in_off_never_polls_issue1948);
     RUN_TEST(watcher_non_git_opt_in_detects_edit_add_delete_issue1948);
     RUN_TEST(watcher_non_git_opt_in_ignores_skipped_paths_issue1948);
+    RUN_TEST(watcher_non_git_opt_in_honours_root_extension_map);
     RUN_TEST(watcher_non_git_opt_in_leaves_git_roots_unchanged_issue1948);
 
     /* Adaptive interval behavior */
