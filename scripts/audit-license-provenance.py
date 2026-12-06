@@ -32,6 +32,9 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # header, MANIFEST.md, THIRD_PARTY.md) rather than inside upstream's notice.
     # This is a routing entry, NOT an exemption -- check_upstream still byte-verifies
     # against the real upstream repository.
+    # angelscript: our Hazelight-dialect fork of tree-sitter-cpp (WI-2225); LICENSE is
+    # upstream cpp MIT verbatim. Routing entry, byte-verified like the others.
+    "angelscript": "tree-sitter/tree-sitter-cpp",
     "arkts": "tree-sitter/tree-sitter-typescript",
     "cfml": "cfmleditor/tree-sitter-cfml",
     "cfscript": "cfmleditor/tree-sitter-cfml",
