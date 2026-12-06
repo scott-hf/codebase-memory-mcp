@@ -502,6 +502,32 @@ TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546) {
 
 /* Splices in a macro and a line comment, which the grammar already read with
  * CRLF, still do; the preprocessed second pass sees the rewritten bytes too. */
+/* MITIGATION: .as parsed as C++ blanks UE decorators so they are not ERROR
+ * ranges; defs keep their lines. A .cpp file is left untouched. */
+TEST(extract_as_unreal_decorators_masked_as_cpp) {
+    const char *src = "class AFoo : AActor\n"
+                      "{\n"
+                      "    UPROPERTY(EditAnywhere, Category = \"A)B\")\n"
+                      "    int Health;\n"
+                      "\n"
+                      "    UFUNCTION(BlueprintCallable,\n"
+                      "              Meta = (X = \"y\"))\n"
+                      "    void Hit(int d)\n"
+                      "    {\n"
+                      "        Health -= d;\n"
+                      "    }\n"
+                      "};\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "Foo.as");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *hit = splice_def(r, "Hit");
+    ASSERT_NOT_NULL(hit);
+    ASSERT_EQ((int)hit->start_line, 8);
+    ASSERT_EQ((int)hit->end_line, 11);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546) {
     CBMFileResult *r = extract("#define LOG2(a, b) \\\r\n"
                                "    do { log_it(a); \\\r\n"
@@ -17856,6 +17882,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
     RUN_TEST(extract_cpp_crlf_string_splice_keeps_later_functions_issue1546);
     RUN_TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546);
+    RUN_TEST(extract_as_unreal_decorators_masked_as_cpp);
     RUN_TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546);
     RUN_TEST(macro_check_reads_no_source_for_regions_outside_functions_issue1735);
     RUN_TEST(macro_check_locates_lines_with_one_table_issue1735);
