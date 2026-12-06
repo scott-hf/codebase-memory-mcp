@@ -23,6 +23,7 @@
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/type_scope.h"
 #include "callable_sig.h"
+#include "cbm.h"
 #include "lang_specs.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
@@ -3399,7 +3400,8 @@ static TSTree *pxc_as_tree(const pxc_file_t *f) {
         return NULL;
     }
     ts_parser_set_language(parser, tl);
-    TSTree *tree = cbm_parse_source(parser, f->source, (uint32_t)f->source_len, (TSParseOptions){0});
+    TSTree *tree =
+        cbm_parse_source(parser, f->source, (uint32_t)f->source_len, (TSParseOptions){0});
     ts_parser_delete(parser);
     return tree;
 }
@@ -3419,8 +3421,8 @@ static bool pxc_c_run_registry_tree(const pxc_file_t *f, pxc_walk_t *w, TSTree *
     if (f->result->has_test_definition_owners) {
         if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
                 w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-                f->imp_vals, f->imp_count, tree, w->out, CBM_SOURCE_ORIGIN_RAW,
-                f->result, f->result->cpp_test_macro_names)) {
+                f->imp_vals, f->imp_count, tree, w->out, CBM_SOURCE_ORIGIN_RAW, f->result,
+                f->result->cpp_test_macro_names)) {
             cbm_pipeline_test_owner_error(f->result);
             return false; /* no append and no fallback on an invalid proof */
         }
@@ -3871,16 +3873,18 @@ static const pxc_engine_t pxc_engines[] = {
     /* A C struct or union is a "Class". C and C++ files fold their fields
      * (a `.h` file is classified C++, and that is where C declares the
      * structs its `.c` files access); CUDA files fold none. */
-    {.name = "c",
-     .langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA, CBM_LANG_ANGELSCRIPT},
-     .lang_count = 4,
-     .build_registry = cbm_c_build_cross_registry,
-     .run_with_registry = pxc_c_run_registry,
-     .run_one = pxc_c_run_defs,
-     .field_source = PXC_FIELDS_DEFS,
-     .field_owner_label = "Class",
-     .field_langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_ANGELSCRIPT},
-     .field_lang_count = 3},
+    {
+        .name = "c",
+        .langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA, CBM_LANG_ANGELSCRIPT},
+        .lang_count = 4,
+        .build_registry = cbm_c_build_cross_registry,
+        .run_with_registry = pxc_c_run_registry,
+        .run_one = pxc_c_run_defs,
+        .field_source = PXC_FIELDS_DEFS,
+        .field_owner_label = "Class",
+        .field_langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_ANGELSCRIPT},
+        .field_lang_count = 3,
+    },
     /* C# has no per-file walk: without its shared registry a C# file gets no
      * cross-file resolution. */
     {.name = "cs",

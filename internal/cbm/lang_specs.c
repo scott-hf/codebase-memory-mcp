@@ -2803,11 +2803,27 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
     // tree-sitter-cpp (ue_decorator, ue_default_statement, ue_delegate_declaration,
     // unterminated_type_declaration wrap C++ node types that are walked as before), so it
     // reuses the C++ node lists; the extractor runs it as CBM_LANG_CPP (cbm.c).
-    [CBM_LANG_ANGELSCRIPT] = {CBM_LANG_ANGELSCRIPT, cpp_func_types, cpp_class_types,
-                              cpp_field_types, cpp_module_types, cpp_call_types, cpp_import_types,
-                              cpp_import_types, cpp_branch_types, cpp_var_types, cpp_assign_types,
-                              cpp_throw_types, NULL, empty_types, cpp_env_funcs, NULL,
-                              tree_sitter_angelscript, NULL},
+    [CBM_LANG_ANGELSCRIPT] =
+        {
+            CBM_LANG_ANGELSCRIPT,
+            cpp_func_types,
+            cpp_class_types,
+            cpp_field_types,
+            cpp_module_types,
+            cpp_call_types,
+            cpp_import_types,
+            cpp_import_types,
+            cpp_branch_types,
+            cpp_var_types,
+            cpp_assign_types,
+            cpp_throw_types,
+            NULL,
+            empty_types,
+            cpp_env_funcs,
+            NULL,
+            tree_sitter_angelscript,
+            NULL,
+        },
 
 };
 
