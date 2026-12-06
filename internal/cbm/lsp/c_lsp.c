@@ -733,6 +733,10 @@ static const char *c_resolve_name(CLSPContext *ctx, const char *name) {
     if (ctx->enclosing_class_qn) {
         const CBMRegisteredFunc *f =
             cbm_registry_lookup_method(ctx->registry, ctx->enclosing_class_qn, name);
+        if (!f) {
+            /* Implicit this: class scope includes inherited members. */
+            f = c_lookup_member(ctx, ctx->enclosing_class_qn, name);
+        }
         if (f)
             return f->qualified_name;
     }
@@ -877,6 +881,10 @@ static const char *c_resolve_name_to_func_qn(CLSPContext *ctx, const char *name)
     if (ctx->enclosing_class_qn) {
         const CBMRegisteredFunc *f =
             cbm_registry_lookup_method(ctx->registry, ctx->enclosing_class_qn, name);
+        if (!f) {
+            /* Implicit this: class scope includes inherited members. */
+            f = c_lookup_member(ctx, ctx->enclosing_class_qn, name);
+        }
         if (f)
             return f->qualified_name;
     }
@@ -3185,7 +3193,10 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
      * SHORT name (last segment) against the registry and retry with the full QN.
      * Reached only after the direct/module/alias/base lookups all miss; prefers
      * an in-module match. Mirrors the C# short-name type fallback. */
-    if (depth == 0 && ctx->registry) {
+    /* A bare base-class spelling reached through the INHERITS walk (depth > 0) is
+     * resolved the same way: the cross pass hands C-family classes their bases
+     * as written ("UDsListRow"), not as QNs. */
+    if ((depth == 0 || (depth > 0 && !strchr(type_qn, '.'))) && ctx->registry) {
         const char *dot = strrchr(type_qn, '.');
         const char *shortn = dot ? dot + 1 : type_qn;
         size_t slen = strlen(shortn);
@@ -5922,6 +5933,13 @@ static void c_process_body_child(CLSPContext *ctx, TSNode child) {
         c_process_function(ctx, child);
     } else if (strcmp(ck, "namespace_definition") == 0) {
         c_process_namespace(ctx, child);
+    } else if (strcmp(ck, "unterminated_type_declaration") == 0) {
+        /* AngelScript: a class/struct/enum with no closing ';' wraps the type
+         * specifier; look through it so the class body is still processed. */
+        uint32_t unc = ts_node_named_child_count(child);
+        for (uint32_t ui = 0; ui < unc; ui++) {
+            c_process_body_child(ctx, ts_node_named_child(child, ui));
+        }
     } else if (strcmp(ck, "class_specifier") == 0 || strcmp(ck, "struct_specifier") == 0) {
         c_process_class(ctx, child);
     } else if (strcmp(ck, "declaration") == 0) {

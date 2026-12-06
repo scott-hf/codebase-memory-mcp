@@ -23,6 +23,7 @@
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/type_scope.h"
 #include "callable_sig.h"
+#include "lang_specs.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
 #include "lsp/py_lsp.h"
@@ -3382,12 +3383,43 @@ static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── C, C++, CUDA ── */
 
+/* An AngelScript file is re-parsed here when the extraction tree was not
+ * retained. The C walk's own fallback parses with the C++ grammar, which
+ * misreads AS (UCLASS() before a class, decorators) and mis-scopes the
+ * enclosing class; parse with the AngelScript grammar instead. Caller deletes
+ * the returned tree (NULL when not AS, a tree is already cached, or on error). */
+static TSTree *pxc_as_tree(const pxc_file_t *f) {
+    if (f->lang != CBM_LANG_ANGELSCRIPT || f->result->cached_tree || !f->source ||
+        f->source_len <= 0) {
+        return NULL;
+    }
+    const TSLanguage *tl = cbm_ts_language(CBM_LANG_ANGELSCRIPT);
+    TSParser *parser = tl ? ts_parser_new() : NULL;
+    if (!parser) {
+        return NULL;
+    }
+    ts_parser_set_language(parser, tl);
+    TSTree *tree = cbm_parse_source(parser, f->source, (uint32_t)f->source_len, (TSParseOptions){0});
+    ts_parser_delete(parser);
+    return tree;
+}
+
+static bool pxc_c_run_registry_tree(const pxc_file_t *f, pxc_walk_t *w, TSTree *tree);
 static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    TSTree *as_tree = pxc_as_tree(f);
+    bool ok = pxc_c_run_registry_tree(f, w, as_tree ? as_tree : f->result->cached_tree);
+    if (as_tree) {
+        ts_tree_delete(as_tree);
+    }
+    return ok;
+}
+
+static bool pxc_c_run_registry_tree(const pxc_file_t *f, pxc_walk_t *w, TSTree *tree) {
     bool cpp_mode = (f->lang != CBM_LANG_C);
     if (f->result->has_test_definition_owners) {
         if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
                 w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-                f->imp_vals, f->imp_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
+                f->imp_vals, f->imp_count, tree, w->out, CBM_SOURCE_ORIGIN_RAW,
                 f->result, f->result->cpp_test_macro_names)) {
             cbm_pipeline_test_owner_error(f->result);
             return false; /* no append and no fallback on an invalid proof */
@@ -3396,13 +3428,23 @@ static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        f->imp_vals, f->imp_count, tree, w->out, f->result->cpp_test_macro_names);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;
 }
 
+static bool pxc_c_run_defs_tree(const pxc_file_t *f, pxc_walk_t *w, TSTree *tree);
 static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    TSTree *as_tree = pxc_as_tree(f);
+    bool ok = pxc_c_run_defs_tree(f, w, as_tree ? as_tree : f->result->cached_tree);
+    if (as_tree) {
+        ts_tree_delete(as_tree);
+    }
+    return ok;
+}
+
+static bool pxc_c_run_defs_tree(const pxc_file_t *f, pxc_walk_t *w, TSTree *tree) {
     bool cpp_mode = (f->lang != CBM_LANG_C);
     /* C/C++ cross LSP takes include_paths/include_ns_qns instead of
      * imports — the existing pipeline doesn't carry C-style include
@@ -3411,7 +3453,7 @@ static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     if (f->result->has_test_definition_owners) {
         if (!cbm_run_c_lsp_cross_with_test_owners(
                 w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count,
-                NULL, NULL, 0, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW, f->result,
+                NULL, NULL, 0, tree, w->out, CBM_SOURCE_ORIGIN_RAW, f->result,
                 f->result->cpp_test_macro_names)) {
             cbm_pipeline_test_owner_error(f->result);
             return false; /* out may be partial: never append it */
@@ -3420,7 +3462,7 @@ static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count, NULL,
-        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        NULL, 0, tree, w->out, f->result->cpp_test_macro_names);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;

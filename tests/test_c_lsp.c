@@ -15747,7 +15747,7 @@ TEST(clsp_angelscript_inherits_cpp_base_unqualified_call) {
         {.qualified_name = "test.row.UCruiseListRow",
          .short_name = "UCruiseListRow",
          .label = "Class",
-         .embedded_types = "test.hdr.UDsListRow",
+         .embedded_types = "UDsListRow", /* bare spelling, as the cross pass supplies */
          .lang = CBM_LANG_ANGELSCRIPT},
         {.qualified_name = "test.row.UCruiseListRow.Refresh",
          .short_name = "Refresh",
