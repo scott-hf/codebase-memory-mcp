@@ -77,10 +77,14 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fourteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
+- Fifteen further grammars (`angelscript`, `arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
   `haskell`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
-  see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
+  see the manifest for per-grammar provenance. `angelscript`
+  ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
+  MIT, (c) 2014 Max Brunsfeld) is the upstream C++ grammar with Unreal
+  AngelScript additions; its grammar source lives in
+  `internal/cbm/vendored/grammars/angelscript/`. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
   (MIT, (c) 2017 Max Brunsfeld; on the
   [tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript)
