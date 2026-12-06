@@ -14,6 +14,7 @@ extern const TSLanguage *tree_sitter_java(void);
 extern const TSLanguage *tree_sitter_cpp(void);
 extern const TSLanguage *tree_sitter_c_sharp(void);
 extern const TSLanguage *tree_sitter_vbnet(void);
+extern const TSLanguage *tree_sitter_angelscript(void);
 extern const TSLanguage *tree_sitter_php_only(void);
 extern const TSLanguage *tree_sitter_lua(void);
 extern const TSLanguage *tree_sitter_scala(void);
@@ -2798,6 +2799,16 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
                               vb_branch_types, vb_var_types, vb_assign_types, vb_throw_types, NULL,
                               vb_decorator_types, cs_env_funcs, NULL, tree_sitter_vbnet, NULL},
 
+    // CBM_LANG_ANGELSCRIPT: Hazelight AngelScript (.as). The grammar is a fork of
+    // tree-sitter-cpp (ue_decorator, ue_default_statement, ue_delegate_declaration,
+    // unterminated_type_declaration wrap C++ node types that are walked as before), so it
+    // reuses the C++ node lists; the extractor runs it as CBM_LANG_CPP (cbm.c).
+    [CBM_LANG_ANGELSCRIPT] = {CBM_LANG_ANGELSCRIPT, cpp_func_types, cpp_class_types,
+                              cpp_field_types, cpp_module_types, cpp_call_types, cpp_import_types,
+                              cpp_import_types, cpp_branch_types, cpp_var_types, cpp_assign_types,
+                              cpp_throw_types, NULL, empty_types, cpp_env_funcs, NULL,
+                              tree_sitter_angelscript, NULL},
+
 };
 
 _Static_assert(sizeof(lang_specs) / sizeof(lang_specs[0]) == CBM_LANG_COUNT,
@@ -2812,6 +2823,7 @@ const char **cbm_conditional_block_types(CBMLanguage lang) {
     switch (lang) {
     case CBM_LANG_C:
     case CBM_LANG_CPP:
+    case CBM_LANG_ANGELSCRIPT:
     case CBM_LANG_CUDA:
     case CBM_LANG_OBJC:
     case CBM_LANG_CSHARP:

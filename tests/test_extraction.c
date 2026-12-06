@@ -502,28 +502,65 @@ TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546) {
 
 /* Splices in a macro and a line comment, which the grammar already read with
  * CRLF, still do; the preprocessed second pass sees the rewritten bytes too. */
-/* MITIGATION: .as parsed as C++ blanks UE decorators so they are not ERROR
- * ranges; defs keep their lines. A .cpp file is left untouched. */
-TEST(extract_as_unreal_decorators_masked_as_cpp) {
-    const char *src = "class AFoo : AActor\n"
+/* AngelScript: the forked C++ grammar reads the Hazelight dialect with no ERROR/MISSING:
+ * UE decorators (also `meta = (...)`), `default X = ...;`, `event`/`delegate`, an
+ * optional ';' after a type body, trailing `property`, and n"Name" literals. */
+TEST(extract_angelscript_decorators_default_event_optional_semicolon) {
+    const char *src = "event void FOnHit(int Damage);\n"
+                      "delegate void FOnTick(float Dt);\n"
+                      "\n"
+                      "UENUM()\n"
+                      "enum EKind\n"
                       "{\n"
-                      "    UPROPERTY(EditAnywhere, Category = \"A)B\")\n"
+                      "    A,\n"
+                      "    B,\n"
+                      "}\n"
+                      "\n"
+                      "USTRUCT()\n"
+                      "struct FPair\n"
+                      "{\n"
+                      "    UPROPERTY()\n"
+                      "    int X;\n"
+                      "}\n"
+                      "\n"
+                      "UCLASS()\n"
+                      "class AFoo : AActor\n"
+                      "{\n"
+                      "    UPROPERTY(EditAnywhere, Category = \"A)B\",\n"
+                      "              meta = (ClampMin = \"0.0\", ClampMax = \"0.5\"))\n"
                       "    int Health;\n"
                       "\n"
-                      "    UFUNCTION(BlueprintCallable,\n"
-                      "              Meta = (X = \"y\"))\n"
+                      "    default Health = 100;\n"
+                      "    default RootComponent.bVisible = false;\n"
+                      "\n"
+                      "    UFUNCTION(BlueprintCallable)\n"
                       "    void Hit(int d)\n"
                       "    {\n"
                       "        Health -= d;\n"
+                      "        Print(n\"Hit\");\n"
                       "    }\n"
-                      "};\n";
-    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "Foo.as");
+                      "\n"
+                      "    int GetHealth() property\n"
+                      "    {\n"
+                      "        return Health;\n"
+                      "    }\n"
+                      "}\n"
+                      "\n"
+                      "UFoo MakeFoo()\n"
+                      "{\n"
+                      "    return nullptr;\n"
+                      "}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_ANGELSCRIPT, "t", "Foo.as");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->parse_incomplete);
     const CBMDefinition *hit = splice_def(r, "Hit");
     ASSERT_NOT_NULL(hit);
-    ASSERT_EQ((int)hit->start_line, 8);
-    ASSERT_EQ((int)hit->end_line, 11);
+    ASSERT_EQ((int)hit->start_line, 28);
+    ASSERT_EQ((int)hit->end_line, 32);
+    ASSERT_NOT_NULL(splice_def(r, "GetHealth"));
+    ASSERT_NOT_NULL(splice_def(r, "MakeFoo"));
+    ASSERT_NOT_NULL(splice_def(r, "AFoo"));
+    ASSERT_NOT_NULL(splice_def(r, "FPair"));
     cbm_free_result(r);
     PASS();
 }
@@ -17882,7 +17919,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
     RUN_TEST(extract_cpp_crlf_string_splice_keeps_later_functions_issue1546);
     RUN_TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546);
-    RUN_TEST(extract_as_unreal_decorators_masked_as_cpp);
+    RUN_TEST(extract_angelscript_decorators_default_event_optional_semicolon);
     RUN_TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546);
     RUN_TEST(macro_check_reads_no_source_for_regions_outside_functions_issue1735);
     RUN_TEST(macro_check_locates_lines_with_one_table_issue1735);

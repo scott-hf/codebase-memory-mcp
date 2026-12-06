@@ -104,6 +104,7 @@ static const lang_name_entry_t LANG_NAME_TABLE[] = {
     {"vbnet", CBM_LANG_VISUALBASIC},
     {"visualbasic", CBM_LANG_VISUALBASIC},
     {"vb", CBM_LANG_VISUALBASIC},
+    {"angelscript", CBM_LANG_ANGELSCRIPT},
     {"php", CBM_LANG_PHP},
     {"lua", CBM_LANG_LUA},
     {"scala", CBM_LANG_SCALA},

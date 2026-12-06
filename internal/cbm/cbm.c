@@ -683,6 +683,9 @@ static bool cbm_timeout_cb(TSParseState *state) {
 
 static CBM_TLS TSParser *tl_parser = NULL;
 static CBM_TLS CBMLanguage tl_parser_lang = CBM_LANG_COUNT; // invalid sentinel
+// The grammar the parser holds. AngelScript is extracted as CBM_LANG_CPP (below) but
+// parses with its own grammar, so the cache keys on the grammar, not on the language.
+static CBM_TLS const TSLanguage *tl_parser_ts = NULL;
 
 // Get or create a thread-local parser configured for the given language.
 static TSParser *get_thread_parser(const TSLanguage *ts_lang, CBMLanguage lang) {
@@ -693,9 +696,10 @@ static TSParser *get_thread_parser(const TSLanguage *ts_lang, CBMLanguage lang) 
         }
         tl_parser_lang = CBM_LANG_COUNT;
     }
-    if (tl_parser_lang != lang) {
+    if (tl_parser_lang != lang || tl_parser_ts != ts_lang) {
         ts_parser_set_language(tl_parser, ts_lang);
         tl_parser_lang = lang;
+        tl_parser_ts = ts_lang;
     }
     return tl_parser;
 }
@@ -1046,6 +1050,7 @@ void cbm_destroy_thread_parser(void) {
         ts_parser_delete(tl_parser);
         tl_parser = NULL;
         tl_parser_lang = CBM_LANG_COUNT;
+        tl_parser_ts = NULL;
     }
     if (tl_cursor_live) {
         ts_tree_cursor_delete(&tl_cursor);
@@ -3366,111 +3371,17 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
     return out ? out : source;
 }
 
-/* MITIGATION (not the fix; the fix is a Hazelight AngelScript grammar): .as
- * files are parsed with the C++ grammar via extra_extensions, and every
- * UPROPERTY()/UFUNCTION()/UCLASS()-style decorator is then an ERROR range.
- * Blank each decorator call, name through its matching ')', with spaces. The
- * length and every line break are kept, so offsets and line numbers still refer
- * to the file on disk. Copied only when a decorator is found. */
-static bool as_decorator_at(const char *s, int i, int n, int *name_len) {
-    static const char *const names[] = {"UPROPERTY", "UFUNCTION", "UCLASS",    "USTRUCT",
-                                        "UENUM",     "UINTERFACE", "UDELEGATE", NULL};
-    if (i > 0 && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_')) {
-        return false;
-    }
-    for (int k = 0; names[k]; k++) {
-        int len = (int)strlen(names[k]);
-        if (i + len > n || strncmp(s + i, names[k], (size_t)len) != 0) {
-            continue;
-        }
-        int j = i + len;
-        while (j < n && (s[j] == ' ' || s[j] == '\t')) {
-            j++;
-        }
-        if (j < n && s[j] == '(') {
-            *name_len = j - i;
-            return true;
-        }
-    }
-    return false;
-}
-
-static const char *as_mask_decorators(CBMArena *a, const char *source, int source_len) {
-    if (!a || !source) {
-        return source;
-    }
-    char *out = NULL;
-    for (int i = 0; i < source_len; i++) {
-        int off = 0;
-        if (!as_decorator_at(source, i, source_len, &off)) {
-            continue;
-        }
-        int depth = 0;
-        int end = i + off;
-        bool in_str = false;
-        for (; end < source_len; end++) {
-            char c = source[end];
-            if (in_str) {
-                if (c == '\\') {
-                    end++;
-                } else if (c == '"' || c == '\n') {
-                    in_str = false;
-                }
-                continue;
-            }
-            if (c == '"') {
-                in_str = true;
-            } else if (c == '(') {
-                depth++;
-            } else if (c == ')' && --depth == 0) {
-                end++;
-                break;
-            }
-        }
-        if (depth != 0) {
-            continue; /* unbalanced: leave the file as written */
-        }
-        if (!out) {
-            out = (char *)cbm_arena_alloc(a, (size_t)source_len + 1);
-            if (!out) {
-                return source;
-            }
-            memcpy(out, source, (size_t)source_len);
-            out[source_len] = '\0';
-        }
-        for (int k = i; k < end; k++) {
-            if (out[k] != '\n' && out[k] != '\r') {
-                out[k] = ' ';
-            }
-        }
-        i = end - 1;
-    }
-    return out ? out : source;
-}
-
-static bool path_has_ext(const char *path, const char *ext) {
-    if (!path) {
-        return false;
-    }
-    size_t pl = strlen(path);
-    size_t el = strlen(ext);
-    return pl >= el && strcmp(path + pl - el, ext) == 0;
-}
-
 /* The bytes the grammar parses. PHP that leaves PHP mode (`?> markup <?php`)
  * is parsed with its markup blanked (#2000), and a C-family line splice before
  * a CRLF is rewritten (#1546); both rewrites keep the length and every line
  * break, so offsets and line numbers still refer to the file on disk. Every
  * other language parses the file as it is. */
 static const char *extract_parse_bytes(CBMArena *a, CBMLanguage language, const char *source,
-                                       int source_len, const char *rel_path) {
+                                       int source_len) {
     if (language == CBM_LANG_PHP) {
         return cbm_php_mask_inline_html(a, source, source_len);
     }
     if (c_splice_lang(language)) {
-        if (language == CBM_LANG_CPP && path_has_ext(rel_path, ".as")) {
-            source = as_mask_decorators(a, source, source_len);
-        }
         return cbm_c_mask_crlf_splices(a, source, source_len);
     }
     return source;
@@ -4146,7 +4057,14 @@ static CBMFileResult *extract_file_ex_body(
         return result;
     }
 
-    source = extract_parse_bytes(a, language, source, source_len, rel_path);
+    /* AngelScript (.as) parses with its own grammar (a C++ fork) but is extracted by the
+     * C++ extractors: classes, methods, fields, calls and base classes are the same node
+     * shapes. Everything after the grammar choice sees CBM_LANG_CPP. */
+    if (language == CBM_LANG_ANGELSCRIPT) {
+        language = CBM_LANG_CPP;
+    }
+
+    source = extract_parse_bytes(a, language, source, source_len);
 
     // Skip pathologically nested Perl before tree-sitter's recursive GLR stack
     // merge overflows a small stack during the parse (see

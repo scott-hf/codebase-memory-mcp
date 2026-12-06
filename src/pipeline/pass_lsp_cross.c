@@ -3275,7 +3275,7 @@ typedef struct {
  * owners): the file then gets nothing from it, and no fallback. */
 typedef bool (*pxc_walk_fn)(const pxc_file_t *f, pxc_walk_t *w);
 
-enum { PXC_ENGINE_LANGS = 3 };
+enum { PXC_ENGINE_LANGS = 4 };
 
 /* Where a file's fields come from. */
 typedef enum {
@@ -3830,15 +3830,15 @@ static const pxc_engine_t pxc_engines[] = {
      * (a `.h` file is classified C++, and that is where C declares the
      * structs its `.c` files access); CUDA files fold none. */
     {.name = "c",
-     .langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA},
-     .lang_count = 3,
+     .langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA, CBM_LANG_ANGELSCRIPT},
+     .lang_count = 4,
      .build_registry = cbm_c_build_cross_registry,
      .run_with_registry = pxc_c_run_registry,
      .run_one = pxc_c_run_defs,
      .field_source = PXC_FIELDS_DEFS,
      .field_owner_label = "Class",
-     .field_langs = {CBM_LANG_C, CBM_LANG_CPP},
-     .field_lang_count = 2},
+     .field_langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_ANGELSCRIPT},
+     .field_lang_count = 3},
     /* C# has no per-file walk: without its shared registry a C# file gets no
      * cross-file resolution. */
     {.name = "cs",

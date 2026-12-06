@@ -564,6 +564,10 @@ static const ext_entry_t EXT_TABLE[] = {
     /* Pine Script */
     {".pine", CBM_LANG_PINE},
 
+    /* Hazelight AngelScript (Unreal): forked C++ grammar. A user's
+     * extra_extensions entry for .as still wins over this default. */
+    {".as", CBM_LANG_ANGELSCRIPT},
+
     /* Pkl */
     {".pkl", CBM_LANG_PKL},
 
@@ -848,6 +852,7 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_KUSTOMIZE] = "Kustomize",
     [CBM_LANG_K8S] = "Kubernetes",
     [CBM_LANG_PINE] = "PineScript",
+    [CBM_LANG_ANGELSCRIPT] = "AngelScript",
     [CBM_LANG_SOLIDITY] = "Solidity",
     [CBM_LANG_TYPST] = "Typst",
     [CBM_LANG_GDSCRIPT] = "GDScript",

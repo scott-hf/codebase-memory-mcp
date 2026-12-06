@@ -1339,7 +1339,7 @@ bool cbm_suppress_same_module_bound_receiver(CBMLanguage lang, bool is_method,
  * in the extension table, so a .c file referencing a symbol declared in its
  * own header would otherwise read as a language boundary. */
 static bool c_cpp_family(CBMLanguage lang) {
-    return lang == CBM_LANG_C || lang == CBM_LANG_CPP;
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_ANGELSCRIPT;
 }
 
 /* ── Cross-language resolution compatibility ─────────────────────────
@@ -1401,6 +1401,7 @@ static int xl_family(CBMLanguage lang) {
         return XL_FAM_JS;
     case CBM_LANG_C:
     case CBM_LANG_CPP:
+    case CBM_LANG_ANGELSCRIPT: /* binds to C++ UCLASS/UFUNCTION names by reflection */
     case CBM_LANG_CUDA:
     case CBM_LANG_OBJC:
         return XL_FAM_C;
@@ -1631,7 +1632,8 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
     if (caller_lang == CBM_LANG_VISUALBASIC) {
         return CBM_FIELD_CALL_AS_USAGE;
     }
-    if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
+    if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP &&
+        caller_lang != CBM_LANG_ANGELSCRIPT) {
         return CBM_FIELD_CALL_KEEP;
     }
     if (callee_text && (strchr(callee_text, '.') || strstr(callee_text, "->"))) {
@@ -1641,7 +1643,8 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
 }
 
 bool cbm_c_arrow_member_call(CBMLanguage caller_lang, const char *callee_text) {
-    if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
+    if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP &&
+        caller_lang != CBM_LANG_ANGELSCRIPT) {
         return false;
     }
     return callee_text != NULL && strstr(callee_text, "->") != NULL;
@@ -3225,7 +3228,7 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (mlen > 0 && strncmp(chosen, module_qn, mlen) == 0 && chosen[mlen] == '.') {
         return false;
     }
-    if (lang == CBM_LANG_C || lang == CBM_LANG_CPP) {
+    if (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_ANGELSCRIPT) {
         const char *label = cbm_registry_label_of(r, chosen);
         if (label && strcmp(label, "Field") == 0) {
             return false; /* CBM_FIELD_CALL_BY_OWNER: the C member resolver decides */
@@ -3264,6 +3267,7 @@ static gate_scope_t gate_scope(CBMLanguage lang) {
     switch (lang) {
     case CBM_LANG_GO:
     case CBM_LANG_CPP:
+    case CBM_LANG_ANGELSCRIPT:
     case CBM_LANG_CSHARP:
     case CBM_LANG_LUA:
     case CBM_LANG_TCL:
