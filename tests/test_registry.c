@@ -1578,6 +1578,35 @@ TEST(name_guess_vetoed_across_languages) {
     PASS();
 }
 
+/* AngelScript is C-family for evidence-backed binding only: a bare-name guess
+ * (unique_name / suffix_match / field_type_hint) onto a C++ symbol is vetoed
+ * (`PC.GetControlledPawn()` must not bind a project function of that name),
+ * while an AS->AS answer and every lsp_* answer stand. */
+TEST(angelscript_name_guess_onto_cpp_vetoed) {
+    cbm_registry_t *r = cbm_registry_new();
+    const char *cpp_qn = "proj.Source.ConstructionSystemComponent.GetControlledPawn";
+    cbm_registry_add_lang(r, "GetControlledPawn", cpp_qn, "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "Helper", "proj.Script.Foo.Helper", "Function", CBM_LANG_ANGELSCRIPT,
+                          false);
+    cbm_resolution_t res =
+        xl_resolve(r, CBM_LANG_ANGELSCRIPT, "GetControlledPawn", "proj.Script.Bar");
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    /* C++ calling C++ keeps the name answer. */
+    res = xl_resolve(r, CBM_LANG_CPP, "GetControlledPawn", "proj.Source.Other");
+    ASSERT_STR_EQ(res.qualified_name, cpp_qn);
+    /* AS -> AS stands. */
+    res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "Helper", "proj.Script.Bar");
+    ASSERT_STR_EQ(res.qualified_name, "proj.Script.Foo.Helper");
+    /* lsp_* answers (known receiver type, inherited member) are never vetoed. */
+    cbm_resolution_t lsp = {.qualified_name = cpp_qn,
+                            .strategy = "lsp_type_dispatch",
+                            .confidence = 0.95,
+                            .candidate_count = 1};
+    ASSERT_FALSE(cbm_registry_name_guess_vetoed(r, CBM_LANG_ANGELSCRIPT, &lsp));
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* tests/cov.c and tests/cov.py share the module QN proj.tests.cov (module QNs
  * drop the extension): a same_module answer across languages is that
  * collision, not evidence. Within the caller's language it stands. */
@@ -3977,6 +4006,7 @@ SUITE(registry) {
     RUN_TEST(cross_language_suffix_match_drops_py_vs_js);
     RUN_TEST(lang_resolution_compatible_families);
     RUN_TEST(name_guess_vetoed_across_languages);
+    RUN_TEST(angelscript_name_guess_onto_cpp_vetoed);
     RUN_TEST(same_module_vetoed_across_languages);
     RUN_TEST(cross_language_config_caller_drops_unique_name_too);
     RUN_TEST(registry_tie_break_is_independent_of_registration_order);

@@ -15725,6 +15725,58 @@ TEST(registry_short_name_indexes) {
     PASS();
 }
 
+/* AngelScript class inheriting a C++ UCLASS: an unqualified call to the C++
+ * base's UFUNCTION inside an .as method resolves through the INHERITS chain.
+ * Needs the AS defs in the shared cross registry (cbm_c_build_cross_registry
+ * used to skip every CBM_LANG_ANGELSCRIPT def). Source is C++-spelled; the
+ * language of the defs is what the registry filter reads. */
+TEST(clsp_angelscript_inherits_cpp_base_unqualified_call) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UDsListRow",
+         .short_name = "UDsListRow",
+         .label = "Class",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UDsListRow.GetListItem",
+         .short_name = "GetListItem",
+         .label = "Method",
+         .receiver_type = "test.hdr.UDsListRow",
+         .return_types = "int",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.row.UCruiseListRow",
+         .short_name = "UCruiseListRow",
+         .label = "Class",
+         .embedded_types = "test.hdr.UDsListRow",
+         .lang = CBM_LANG_ANGELSCRIPT},
+        {.qualified_name = "test.row.UCruiseListRow.Refresh",
+         .short_name = "Refresh",
+         .label = "Method",
+         .receiver_type = "test.row.UCruiseListRow",
+         .return_types = "void",
+         .lang = CBM_LANG_ANGELSCRIPT},
+    };
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&arena, defs, 4);
+    ASSERT_NOT_NULL(reg);
+    const char *src = "class UCruiseListRow : public UDsListRow {\n"
+                      "  void Refresh() { GetListItem(); }\n"
+                      "};\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_c_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.row",
+                                      /*cpp_mode=*/true, reg, NULL, NULL, 0, NULL, &out);
+    bool found = false;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *rc = &out.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "Refresh") && rc->callee_qn &&
+            strcmp(rc->callee_qn, "test.hdr.UDsListRow.GetListItem") == 0) {
+            found = true;
+        }
+    }
+    ASSERT_TRUE(found);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 /* C++ sibling guard: the same shared-registry read-only invariant for the
@@ -17181,6 +17233,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_preprocessed_destructor_rewrite_respects_origin_during_rewrite);
     RUN_TEST(clsp_tier2_shared_registry_readonly_c);
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
+    RUN_TEST(clsp_angelscript_inherits_cpp_base_unqualified_call);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);

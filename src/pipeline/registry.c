@@ -3577,8 +3577,17 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
         strcmp(res->strategy, "same_module") != 0) {
         return false;
     }
-    return !cbm_lang_resolution_compatible(caller_lang,
-                                           registry_entry_language(r, res->qualified_name));
+    CBMLanguage target_lang = registry_entry_language(r, res->qualified_name);
+    /* AngelScript shares the C family only for evidence-backed binding (the
+     * c_lsp receiver / INHERITS walk, whose lsp_* answers never reach this
+     * veto). A bare-name guess onto a C++ symbol is a collision:
+     * `PC.GetControlledPawn()` (an engine method) must not bind a project
+     * function that merely shares the name. */
+    if (caller_lang == CBM_LANG_ANGELSCRIPT && target_lang != CBM_LANG_COUNT &&
+        target_lang != CBM_LANG_ANGELSCRIPT) {
+        return true;
+    }
+    return !cbm_lang_resolution_compatible(caller_lang, target_lang);
 }
 
 /* call_lang: the calling file's language for a CALLS resolve, CBM_LANG_COUNT

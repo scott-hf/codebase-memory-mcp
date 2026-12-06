@@ -7231,7 +7231,12 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
     cbm_cpp_stdlib_register(reg, arena);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
-        if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) {
+        /* AngelScript classes are C++-engine types (cbm.c remaps the language
+         * to C++ for extraction): without them an .as class that inherits a
+         * C++ UCLASS has no registry entry, so an unqualified call to an
+         * inherited UFUNCTION never walks the INHERITS chain. */
+        if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA &&
+            d->lang != CBM_LANG_ANGELSCRIPT) {
             continue;
         }
         c_register_lsp_defs(arena, reg, "", d, 1);
