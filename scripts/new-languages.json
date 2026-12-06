@@ -1291,5 +1291,19 @@
     "filenames": [],
     "has_scanner": true,
     "module_root": "source_file"
+  },
+  {
+    "name": "angelscript",
+    "enum": "ANGELSCRIPT",
+    "display": "AngelScript",
+    "ts_func": "tree_sitter_angelscript",
+    "repo": "https://github.com/tree-sitter/tree-sitter-cpp",
+    "subdir": "",
+    "extensions": [
+      ".as"
+    ],
+    "filenames": [],
+    "has_scanner": true,
+    "module_root": "translation_unit"
   }
 ]
