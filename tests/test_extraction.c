@@ -555,8 +555,8 @@ TEST(extract_angelscript_decorators_default_event_optional_semicolon) {
     ASSERT_FALSE(r->parse_incomplete);
     const CBMDefinition *hit = splice_def(r, "Hit");
     ASSERT_NOT_NULL(hit);
-    ASSERT_EQ((int)hit->start_line, 28);
-    ASSERT_EQ((int)hit->end_line, 32);
+    ASSERT_EQ((int)hit->start_line, 29);
+    ASSERT_EQ((int)hit->end_line, 33);
     ASSERT_NOT_NULL(splice_def(r, "GetHealth"));
     ASSERT_NOT_NULL(splice_def(r, "MakeFoo"));
     ASSERT_NOT_NULL(splice_def(r, "AFoo"));

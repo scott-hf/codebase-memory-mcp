@@ -934,6 +934,14 @@ SEMANTIC_CASE(cuda, CUDA, "main.cu",
               "__device__ int bare(int handler) { return handler; }\n",
               "handler", "call_expression", 2, 2);
 
+SEMANTIC_CASE(angelscript, ANGELSCRIPT, "main.as",
+              "int handler() { return 0; }\n"
+              "int accept(int value) { return value; }\n"
+              "int argument(int handler) { return accept(handler); }\n"
+              "int direct() { return handler(); }\n"
+              "int bare(int handler) { return handler; }\n",
+              "handler", "call_expression", 2, 2);
+
 NATIVE_SCOPE_CASE(cobol, COBOL, "main.cob",
                   "       IDENTIFICATION DIVISION.\n"
                   "       PROGRAM-ID. argument.\n"
@@ -1231,6 +1239,7 @@ SEMANTIC_CASE(agda, AGDA, "Main.agda",
     X(elm)                \
     X(fortran)            \
     X(cuda)               \
+    X(angelscript)        \
     X(cobol)              \
     X(verilog)            \
     X(emacslisp)          \
@@ -1273,8 +1282,8 @@ MATRIX_A_CASES(DEFINE_MATRIX_TEST)
 static const MatrixCase *const MATRIX_A_CASE_ROWS[] = {MATRIX_A_CASES(MATRIX_CASE_POINTER)};
 #undef MATRIX_CASE_POINTER
 
-_Static_assert(sizeof(MATRIX_A_CASE_ROWS) / sizeof(MATRIX_A_CASE_ROWS[0]) == 68,
-               "GO..ARKTS call-capable matrix must contain exactly 68 language rows");
+_Static_assert(sizeof(MATRIX_A_CASE_ROWS) / sizeof(MATRIX_A_CASE_ROWS[0]) == 69,
+               "GO..ARKTS call-capable matrix must contain exactly 69 language rows");
 
 size_t repro_call_argument_matrix_a_copy_language_ids(CBMLanguage *language_ids, size_t capacity) {
     size_t row_count = sizeof(MATRIX_A_CASE_ROWS) / sizeof(MATRIX_A_CASE_ROWS[0]);

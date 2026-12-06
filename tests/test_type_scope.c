@@ -402,7 +402,8 @@ TEST(type_scope_engine_table_rows) {
     static const CBMLanguage served[] = {
         CBM_LANG_GO,         CBM_LANG_C,          CBM_LANG_CPP, CBM_LANG_CUDA, CBM_LANG_PYTHON,
         CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX, CBM_LANG_PHP,  CBM_LANG_CSHARP,
-        CBM_LANG_JAVA,       CBM_LANG_KOTLIN,     CBM_LANG_RUST, CBM_LANG_RUBY};
+        CBM_LANG_JAVA,       CBM_LANG_KOTLIN,     CBM_LANG_RUST, CBM_LANG_RUBY,
+        CBM_LANG_ANGELSCRIPT};
     int served_count = 0;
     for (int lang = 0; lang < CBM_LANG_COUNT; lang++) {
         bool expect = false;
@@ -415,7 +416,7 @@ TEST(type_scope_engine_table_rows) {
         ASSERT_EQ(cbm_pxc_wants_identities((CBMLanguage)lang),
                   cbm_type_scope_lang((CBMLanguage)lang) != NULL);
     }
-    ASSERT_EQ(served_count, 14);
+    ASSERT_EQ(served_count, 15);
     ASSERT(cbm_pxc_wants_identities(CBM_LANG_GO));
     ASSERT(cbm_pxc_wants_identities(CBM_LANG_PYTHON));
     /* One row, one registry: C, C++ and CUDA share one, as do JavaScript,
@@ -424,6 +425,7 @@ TEST(type_scope_engine_table_rows) {
     int js_row = cbm_pxc_engine_of_lang(CBM_LANG_JAVASCRIPT);
     ASSERT_EQ(cbm_pxc_engine_of_lang(CBM_LANG_CPP), c_row);
     ASSERT_EQ(cbm_pxc_engine_of_lang(CBM_LANG_CUDA), c_row);
+    ASSERT_EQ(cbm_pxc_engine_of_lang(CBM_LANG_ANGELSCRIPT), c_row);
     ASSERT_EQ(cbm_pxc_engine_of_lang(CBM_LANG_TYPESCRIPT), js_row);
     ASSERT_EQ(cbm_pxc_engine_of_lang(CBM_LANG_TSX), js_row);
     ASSERT_NEQ(cbm_pxc_engine_of_lang(CBM_LANG_JAVA), cbm_pxc_engine_of_lang(CBM_LANG_KOTLIN));
