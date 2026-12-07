@@ -373,6 +373,9 @@ static const char *cpp_var_types[] = {"declaration", NULL};
  * member, so a local counter's `i++` would bind by name to an unrelated member. */
 static const char *cpp_assign_types[] = {"assignment_expression", NULL};
 static const char *cpp_throw_types[] = {"throw_statement", NULL};
+/* ue_decorator exists only in the forked AngelScript grammar (UCLASS/UFUNCTION/UPROPERTY/...
+ * siblings that precede the declaration they decorate); C++ never produces the node. */
+static const char *cpp_decorator_types[] = {"ue_decorator", NULL};
 
 // ==================== C# ====================
 static const char *cs_func_types[] = {
@@ -1808,7 +1811,7 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
     [CBM_LANG_CPP] = {CBM_LANG_CPP, cpp_func_types, cpp_class_types, cpp_field_types,
                       cpp_module_types, cpp_call_types, cpp_import_types, cpp_import_types,
                       cpp_branch_types, cpp_var_types, cpp_assign_types, cpp_throw_types, NULL,
-                      empty_types, cpp_env_funcs, NULL, tree_sitter_cpp, NULL},
+                      cpp_decorator_types, cpp_env_funcs, NULL, tree_sitter_cpp, NULL},
 
     // CBM_LANG_CSHARP
     [CBM_LANG_CSHARP] = {CBM_LANG_CSHARP, cs_func_types, cs_class_types, cs_field_types,
@@ -2818,7 +2821,7 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
             cpp_assign_types,
             cpp_throw_types,
             NULL,
-            empty_types,
+            cpp_decorator_types,
             cpp_env_funcs,
             NULL,
             tree_sitter_angelscript,

@@ -561,6 +561,16 @@ TEST(extract_angelscript_decorators_default_event_optional_semicolon) {
     ASSERT_NOT_NULL(splice_def(r, "MakeFoo"));
     ASSERT_NOT_NULL(splice_def(r, "AFoo"));
     ASSERT_NOT_NULL(splice_def(r, "FPair"));
+    /* ue_decorator siblings are extracted as decorators of the declaration they precede. */
+    ASSERT_NOT_NULL(hit->decorators);
+    ASSERT_NOT_NULL(hit->decorators[0]);
+    ASSERT_NOT_NULL(strstr(hit->decorators[0], "UFUNCTION"));
+    ASSERT_NOT_NULL(strstr(hit->decorators[0], "BlueprintCallable"));
+    ASSERT_NULL(hit->decorators[1]);
+    const CBMDefinition *afoo = splice_def(r, "AFoo");
+    ASSERT_NOT_NULL(afoo->decorators);
+    ASSERT_NOT_NULL(strstr(afoo->decorators[0], "UCLASS"));
+    ASSERT_NULL(splice_def(r, "GetHealth")->decorators);
     cbm_free_result(r);
     PASS();
 }
