@@ -29,6 +29,7 @@ this doc is the full cost picture so the next pass does not start from scratch.
 | Round 2 (file-copy staging, unsynced WAL switch) | 2800-3800 (no visible gain) |
 | Round 3 (no git spawn in non-git tree, monitor stop slices) | 2800-3300 measured pre-fix; fix gain est. 250-450, unconfirmed |
 | Round 4 (R4a/b/c merged, 2f0a4fe9) | see "Round 4 result" below |
+| Round 6b (resident worker, `CBM_RESIDENT_WORKER=1`, opt-in) | ~60-130 saved per refresh; below run-to-run noise, see "Round 6b" |
 | No-edit `fast` call | ~925 |
 
 ## Bucket table (round 3 pre-fix, `fast`, 3015 ms wall)
@@ -151,3 +152,102 @@ Findings:
   87 MB file; reproduce with several repeats before treating as code.
 - Remaining ceiling with current design: ~2.0 s; sub-second needs in-place
   delta (no clone/seal/rename/`writes`), resident worker, persisted corpus.
+
+## Round 6b: resident index worker (opt-in, `CBM_RESIDENT_WORKER=1`)
+
+Toggle: export `CBM_RESIDENT_WORKER=1` in the daemon's environment before
+`daemon start` (the daemon reads it per request; the CLI's environment does not
+matter). Optional `CBM_RESIDENT_WORKER_IDLE_S` (default 120, capped at half the
+worker quiet timeout, floor 1). Unset or any other value: behaviour is exactly
+the old one-shot worker; no resident code path runs and no resident log mark
+is written (`tests/test_resident_worker.py` checks both).
+
+Design:
+- The resident is the same supervised worker process, started with an extra
+  `--index-worker-resident <dir>` argument (`<cache>/logs/resident*.d`). The
+  first job comes through argv as before. After writing its response the worker
+  frees the server, releases its project leases, writes `<response>.done` and
+  polls `<dir>/job.json` every 2 ms. The daemon submits a later job by writing
+  `job.tmp` and renaming it to `job.json` (line 1: response path, rest: args).
+  The worker claims it by renaming to `job.taken`, then runs it with a new
+  server, scope and leases. No graph, registry or DB state is cached between
+  jobs.
+- Eligible requests (`application_resident_eligible`): flag on; mode `fast` or
+  `moderate`; project DB already exists; no recovery marker or quarantine file;
+  no resource-limit policy, because those need a publication fence per spawn.
+  Anything else spawns the normal worker. An ineligible request for a project
+  with a parked resident (for example `full`) retires that resident first.
+- Daemon registry: up to 4 parked residents, one per project. A resident is
+  parked only after a clean job (CLEAN, exit 0, response accepted, not
+  cancelled). It is reused only if all of these hold: it is younger than
+  half the idle window; the memory slice is unchanged; the exe size and mtime
+  are unchanged; the project DB size and mtime still match what was recorded
+  at park time; the process is alive and idle; and the submit succeeded. A
+  failed check retires it with a `reason`.
+- Fallback: if the resident ends before claiming the job (`job.json` still
+  there), the daemon logs `daemon.resident.fallback reason=not_taken` and
+  starts the ordinary worker with the same args, budget, policy and duration
+  origin. A resident that fails to start logs `reason=start_failed` and spawns
+  normally. A job that was claimed and then failed is reported as that job's
+  failure, as before, and is never re-run.
+- Log marks: daemon `daemon.resident.spawn|reuse|retire|fallback` (`project`,
+  `reason`) and `index.supervisor.resident_job_done`. Worker
+  `index.worker.resident.ready|job seq=N|exit reason=idle|maintenance|bad_job|job_failed`.
+  The worker lines are kept in the worker log only when `CBM_PROFILE=1`.
+
+Why isolation is unchanged:
+- Memory: it is the same process in the same Job Object with the same memory
+  cap. The cap covers the whole process lifetime, so a leak that grows across
+  jobs is still capped. The idle exit and the reuse window bound how long
+  that can build up. A budget change retires the resident.
+- Crash containment: a crash in a job is the worker process ending, exactly as
+  today. The supervisor reports it for that job and the resident is not parked.
+- Cancellation: cancel kills the process tree as before. A cancelled job is
+  never parked.
+- Quiet timeout and idle shutdown: the resident exits on its own after the idle
+  window, which is capped at half the quiet timeout, so the quiet watchdog
+  never fires on an idle resident. Daemon shutdown and free retire every parked
+  resident first (`daemon.resident.retire reason=shutdown`).
+- Maintenance and exe update: the maintenance observer still runs. On cohort or
+  update intent an idle resident exits (`reason=maintenance`). A changed exe
+  stamp retires it before reuse. The worker's local-transition claim is shared,
+  so an idle resident does not block other workers.
+- Invalidation: the DB stamp check retires a resident whose DB changed
+  underneath it, for example after a full index or a delete. Nothing is cached,
+  so this check is defence in depth, not a correctness requirement.
+
+Measured (`docs/perf/incremental-profile.sh`, r3 scratch repo, flag off and
+then on, 4 `fast` edits plus 1 no-op each, two rounds; the machine was busy, so
+walls are noisy):
+
+| Bucket (ms) | off | on (reused) |
+|---|---|---|
+| daemon request -> worker running (spawn to first worker log line, vs job claimed) | 63-146 | 8-18 |
+| worker run (fast, one-line edit) | 2104-3013 (outlier 4848) | 2003-2669 |
+| worker run (no-op) | 253-378 | 265-271 |
+| wall, fast edit | 2474-3364 (outlier 5365) | 2358-3138 |
+| wall, no-op | 574-740 | 545-641 |
+
+One reused run spent 860 ms between `worker_budget` and `daemon.resident.reuse`,
+inside the reuse checks (exe and DB stat, submit write). It did not happen
+again in the second round; this looks like a filesystem or AV stall, but it is
+unconfirmed.
+
+Result: the handoff saves about 55-130 ms per refresh, which is the spawn and
+early worker init. That is smaller than the ~500 ms "fixed cost" estimate,
+because most of that cost is the CLI process (exe load, identity, IPC), which a
+resident worker cannot remove, and fast_exit had already made worker exit and
+reap cheap (tail 14-52 ms). A one-line edit is still ~2.1-2.5 s. The
+remaining time is inside the worker pipeline (R5, R6a, R6c). Keeping the
+registry and preseed warm across resident jobs would be the next step for this
+route; it touches the pipeline, so it was out of scope here.
+
+Known cost: retiring a resident at shutdown kills it, which logs
+`index.supervisor.worker_cancelled outcome=killed` once per parked resident.
+
+Test: `python tests/test_resident_worker.py build/c/codebase-memory-mcp.exe`
+uses an isolated cache and runtime dir. It runs a full index plus two fast
+refreshes with the flag on and checks spawn, reuse, two
+`resident_job_done`, `index.worker.resident.job seq=2`, no fallback, and that
+all three functions are in the graph. It then repeats with the flag off and
+checks that no resident mark appears. Passed on Windows.
