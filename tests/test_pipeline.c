@@ -36892,6 +36892,75 @@ static void sem_delta_index_and_edit(const char *tmp, const char *db, bool full_
     write_sem_family(tmp, "User_config.go", "User");
 }
 
+/* Round 6c: the corpus-memo log marks of the semantic pass. */
+static char g_sem_memo_log[4096];
+static atomic_flag g_sem_memo_log_spin = ATOMIC_FLAG_INIT;
+
+static void sem_memo_log_sink(const char *line) {
+    if (!line || !strstr(line, "pass.semantic.corpus_reuse")) {
+        return;
+    }
+    while (atomic_flag_test_and_set_explicit(&g_sem_memo_log_spin, memory_order_acquire)) {}
+    size_t used = strlen(g_sem_memo_log);
+    size_t avail = sizeof(g_sem_memo_log) - used;
+    if (avail > 1) {
+        int n = snprintf(g_sem_memo_log + used, avail, "%s\n", line);
+        if (n < 0 || (size_t)n >= avail) {
+            g_sem_memo_log[sizeof(g_sem_memo_log) - 1] = '\0';
+        }
+    }
+    atomic_flag_clear_explicit(&g_sem_memo_log_spin, memory_order_release);
+}
+
+/* One incremental run of the edited User family, with `comment` appended. */
+static cbm_incremental_route_t sem_delta_edit_once(const char *tmp, const char *db,
+                                                   const char *comment) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/User_config.go", tmp);
+    write_sem_family(tmp, "User_config.go", "User");
+    FILE *f = cbm_fopen(path, "a");
+    if (f) {
+        fputs(comment, f);
+        fclose(f);
+    }
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NOOP;
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (p) {
+        (void)cbm_pipeline_run(p);
+        route = cbm_pipeline_incremental_test_last_route();
+        cbm_pipeline_free(p);
+    }
+    return route;
+}
+
+/* Flag on: full index (writes the memo from the full corpus), a warm-up edit
+ * (the delta route's proxy corpus differs from the full one, so this misses
+ * and rewrites the memo), then the same edit as the other databases. Its
+ * token lists equal the warm-up's (only the appended comment differs, and
+ * identical bytes would take the noop route), so it must reuse the memo. */
+static void sem_delta_memo_index_and_edit(const char *tmp, const char *db,
+                                          cbm_incremental_route_t *route, bool *hit) {
+    cbm_setenv("CBM_SEM_PERSIST_CORPUS", "1", 1);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (p) {
+        (void)cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    (void)sem_delta_edit_once(tmp, db, "\n// warm-up edit for the corpus memo\n");
+
+    g_sem_memo_log[0] = '\0';
+    CBMLogLevel previous_level = cbm_log_get_level();
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_sink(sem_memo_log_sink);
+    *route = sem_delta_edit_once(tmp, db, "\n// edited: same names, new bytes\n");
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(previous_level);
+    cbm_unsetenv("CBM_SEM_PERSIST_CORPUS");
+    *hit = strstr(g_sem_memo_log, "hit=1") != NULL;
+    write_sem_family(tmp, "User_config.go", "User");
+}
+
 TEST(pipeline_semantic_delta_closure_matches_full_scorer) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_semdelta_XXXXXX");
@@ -36907,17 +36976,42 @@ TEST(pipeline_semantic_delta_closure_matches_full_scorer) {
     char db_closure[512];
     snprintf(db_full, sizeof(db_full), "%s/full.db", tmp);
     snprintf(db_closure, sizeof(db_closure), "%s/closure.db", tmp);
+    char db_memo[512];
+    snprintf(db_memo, sizeof(db_memo), "%s/memo.db", tmp);
 
     cbm_setenv("CBM_SEMANTIC_THRESHOLD", "0.05", 1);
     cbm_incremental_route_t route_full = CBM_INCREMENTAL_ROUTE_NOOP;
     cbm_incremental_route_t route_closure = CBM_INCREMENTAL_ROUTE_NOOP;
+    cbm_incremental_route_t route_memo = CBM_INCREMENTAL_ROUTE_NOOP;
+    bool memo_hit = false;
     sem_delta_index_and_edit(tmp, db_full, true, &route_full);
     sem_delta_index_and_edit(tmp, db_closure, false, &route_closure);
+    sem_delta_memo_index_and_edit(tmp, db_memo, &route_memo, &memo_hit);
     cbm_unsetenv("CBM_SEMANTIC_THRESHOLD");
     cbm_pipeline_incremental_test_reset_faults();
-    /* Both must be the delta route, or this compares two full rebuilds. */
+    /* All must be the delta route, or this compares full rebuilds. */
     ASSERT_EQ(route_full, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     ASSERT_EQ(route_closure, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(route_memo, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    /* Round 6c: the flag-on run reused the persisted corpus... */
+    ASSERT_TRUE(memo_hit);
+    {
+        /* ...and published exactly the flag-off rows. */
+        cbm_store_t *sm = cbm_store_open_path(db_memo);
+        cbm_store_t *sc0 = cbm_store_open_path(db_closure);
+        ASSERT_NOT_NULL(sm);
+        ASSERT_NOT_NULL(sc0);
+        int memo_rows = 0;
+        ASSERT_TRUE(
+            sem_same_rows(cbm_store_get_db(sc0), cbm_store_get_db(sm),
+                          "SELECT s.qualified_name, t.qualified_name, e.properties FROM edges e "
+                          "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                          "WHERE e.type = 'SEMANTICALLY_RELATED' ORDER BY 1, 2",
+                          &memo_rows));
+        ASSERT_GT(memo_rows, 0);
+        cbm_store_close(sm);
+        cbm_store_close(sc0);
+    }
 
     cbm_store_t *sf = cbm_store_open_path(db_full);
     cbm_store_t *sc = cbm_store_open_path(db_closure);

@@ -2124,6 +2124,8 @@ const cbm_doc_candidate_t *cbm_pipeline_doc_candidates(const cbm_pipeline_t *p, 
 
 /* Pipeline accessors for incremental use */
 const char *cbm_pipeline_repo_path(const cbm_pipeline_t *p);
+/* The run's database path (the semantic pass keeps its corpus memo beside it). */
+const char *cbm_pipeline_db_path(const cbm_pipeline_t *p);
 const cbm_test_declarations_t *cbm_pipeline_test_declarations(const cbm_pipeline_t *p);
 /* Without an active run snapshot this only validates fresh's source state. */
 bool cbm_pipeline_project_source_matches(const cbm_pipeline_t *p, const cbm_userconfig_t *fresh);

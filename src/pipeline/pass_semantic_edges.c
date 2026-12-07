@@ -1418,6 +1418,22 @@ static void phase4_build_and_store_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *fun
     cbm_free(CBM_MEM_CLASS_SEMANTIC, qvecs);
 }
 
+/* Phase 5b/5c: allocate the band tables and fill them from the signatures.
+ * Shared by the full LSH build and the corpus-memo reuse (which loads the
+ * signatures instead of computing them). */
+static sem_bucket_t **phase5_buckets_from_signatures(const uint64_t *signatures, int func_count) {
+    sem_bucket_t **band_buckets =
+        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(SEM_LSH_BANDS) * (sizeof(sem_bucket_t *)));
+    if (band_buckets) {
+        for (int b = 0; b < SEM_LSH_BANDS; b++) {
+            band_buckets[b] = cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
+                                         (size_t)(SEM_BUCKET_COUNT) * (sizeof(sem_bucket_t)));
+        }
+        phase5c_build_lsh_buckets(signatures, func_count, band_buckets);
+    }
+    return band_buckets;
+}
+
 /* Phase 5: hyperplane generation → signatures → LSH bucket population.
  * Returns the malloc'd signatures array and band_buckets[] via out-params;
  * caller frees both. */
@@ -1438,18 +1454,8 @@ static void phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_c
         cbm_parallel_for(worker_count, sig_build_worker, &sc, opts);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, hyperplanes);
-
-    sem_bucket_t **band_buckets =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(SEM_LSH_BANDS) * (sizeof(sem_bucket_t *)));
-    if (band_buckets) {
-        for (int b = 0; b < SEM_LSH_BANDS; b++) {
-            band_buckets[b] = cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                                         (size_t)(SEM_BUCKET_COUNT) * (sizeof(sem_bucket_t)));
-        }
-        phase5c_build_lsh_buckets(signatures, func_count, band_buckets);
-    }
     *out_signatures = signatures;
-    *out_buckets = band_buckets;
+    *out_buckets = phase5_buckets_from_signatures(signatures, func_count);
 }
 
 /* Checksum every input the scorer reads, so two runs can be compared at the
@@ -3442,6 +3448,394 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
     doc_files_free(&files);
 }
 
+/* ── Round 6c: persisted corpus memo (CBM_SEM_PERSIST_CORPUS=1) ──────────
+ *
+ * Phases 3-5 (corpus finalize, TF-IDF + RI vectors, LSH signatures) are a
+ * pure function of the ordered per-function token lists plus build constants.
+ * Every run with the flag on saves, per function in canonical (qn) order, the
+ * hash of its token list, its TF-IDF terms, its quantized RI code and its LSH
+ * signature. A closure-delta run with the flag on still tokenizes every
+ * function; when the token lists and the parameters equal the saved ones, it
+ * loads those values instead of recomputing them -- the same bytes the
+ * skipped phases would produce, so the scorer's output is bit-identical. Any
+ * mismatch, missing or unreadable memo runs today's path and rewrites it.
+ *
+ * The memo lives in a sidecar SQLite file beside the database
+ * (<db_path>.semmemo), not in the database itself: both the full route (fresh
+ * dump) and the delta route (staging clone published over the live file)
+ * replace the database file after the pass runs, so a row written into it
+ * here would never survive. The memo validates itself by content, so it does
+ * not need to be versioned with any graph generation. */
+#include "sqlite3.h"
+
+enum {
+    SEM_MEMO_VERSION = 1,
+    SEM_MEMO_BUSY_MS = 2000,
+    SEM_MEMO_TFIDF_TERM_BYTES = (int)(sizeof(int32_t) + sizeof(float)),
+};
+
+typedef struct {
+    sqlite3 *db;
+    const char *project;
+    uint64_t params_hash;
+    uint64_t docset_hash;
+    uint64_t *doc_hash;   /* per function, canonical order */
+    const char **qns;     /* per function, borrowed from the gbuf nodes */
+    const char *miss_why; /* the reason a load did not hit (log only) */
+} sem_memo_t;
+
+/* Read like CBM_SEM_DELTA_FULL (cbm_safe_getenv); "0" and empty mean off. */
+static bool sem_persist_corpus_enabled(void) {
+    char buf[CBM_SZ_64];
+    const char *v = cbm_safe_getenv("CBM_SEM_PERSIST_CORPUS", buf, sizeof(buf), NULL);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+/* Everything besides the token lists that phases 3-5 depend on: the build
+ * constants, the config, the mode, and two probes of the build's fixed tables
+ * (pretrained random-index vectors, the RSQ rotation) so a binary whose
+ * tables changed never reuses another binary's memo. */
+static uint64_t sem_memo_params_hash(const cbm_sem_config_t *cfg, int mode) {
+    uint32_t thr_bits = 0;
+    memcpy(&thr_bits, &cfg->threshold, sizeof(thr_bits));
+    const uint64_t fixed[] = {
+        SEM_MEMO_VERSION,        SEM_LSH_BANDS,     SEM_LSH_ROWS,
+        NUM_HYPERPLANES,         CBM_SEM_DIM,       CBM_RSQ_DIM,
+        sizeof(cbm_rsq_code_t),  CBM_SEM_MAX_OCCUR, CBM_SEM_WINDOW,
+        CBM_SEM_SPARSE_NNZE,     thr_bits,          (uint64_t)(int64_t)cfg->max_edges,
+        (uint64_t)(int64_t)mode,
+    };
+    uint64_t h = XXH3_64bits(fixed, sizeof(fixed));
+    cbm_sem_vec_t probe;
+    cbm_sem_random_index("cbm_sem_memo_probe", &probe);
+    h = XXH3_64bits_withSeed(probe.v, sizeof(probe.v), h);
+    cbm_sem_normalize(&probe);
+    cbm_rsq_code_t code;
+    memset(&code, 0, sizeof(code));
+    cbm_rsq_encode(probe.v, &code);
+    return XXH3_64bits_withSeed(&code, sizeof(code), h);
+}
+
+/* Hash each function's ordered token list and the whole document set (qn +
+ * token hash per function, canonical order). Called while node_ptrs is
+ * alive; keeps borrowed qn pointers (the gbuf nodes outlive the pass). */
+static bool sem_memo_hash_docs(sem_memo_t *m, const cbm_gbuf_node_t **node_ptrs, char **all_tokens,
+                               const size_t *offsets, const int *token_counts, int func_count) {
+    size_t n = func_count > 0 ? (size_t)func_count : SKIP_ONE;
+    m->doc_hash = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(uint64_t));
+    m->qns = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(char *));
+    if (!m->doc_hash || !m->qns || (func_count > 0 && (!all_tokens || !offsets))) {
+        return false;
+    }
+    XXH3_state_t st;
+    XXH3_state_t set;
+    (void)XXH3_64bits_reset(&set);
+    (void)XXH3_64bits_update(&set, &func_count, sizeof(func_count));
+    for (int f = 0; f < func_count; f++) {
+        (void)XXH3_64bits_reset(&st);
+        int tc = token_counts[f];
+        (void)XXH3_64bits_update(&st, &tc, sizeof(tc));
+        char **tokens = &all_tokens[offsets[f]];
+        for (int t = 0; t < tc; t++) {
+            const char *tok = tokens[t] ? tokens[t] : "";
+            (void)XXH3_64bits_update(&st, tok, strlen(tok) + SKIP_ONE); /* with the NUL */
+        }
+        m->doc_hash[f] = XXH3_64bits_digest(&st);
+        const char *qn = node_ptrs[f]->qualified_name ? node_ptrs[f]->qualified_name : "";
+        m->qns[f] = qn;
+        (void)XXH3_64bits_update(&set, qn, strlen(qn) + SKIP_ONE);
+        (void)XXH3_64bits_update(&set, &m->doc_hash[f], sizeof(m->doc_hash[f]));
+    }
+    m->docset_hash = XXH3_64bits_digest(&set);
+    return true;
+}
+
+static bool sem_memo_exec(sqlite3 *db, const char *sql) {
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+/* Open (creating lazily) the sidecar memo. False leaves the memo unused. */
+static bool sem_memo_open(sem_memo_t *m, const char *db_path) {
+    if (!db_path || !db_path[0]) {
+        return false;
+    }
+    char path[CBM_SZ_4K];
+    int n = snprintf(path, sizeof(path), "%s.semmemo", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    if (sqlite3_open_v2(path, &m->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) !=
+        SQLITE_OK) {
+        sqlite3_close(m->db);
+        m->db = NULL;
+        return false;
+    }
+    sqlite3_busy_timeout(m->db, SEM_MEMO_BUSY_MS);
+    if (!sem_memo_exec(m->db, "PRAGMA synchronous=NORMAL;") ||
+        !sem_memo_exec(m->db,
+                       "CREATE TABLE IF NOT EXISTS semantic_corpus_memo("
+                       "project TEXT PRIMARY KEY, version INTEGER NOT NULL, "
+                       "params_hash INTEGER NOT NULL, docset_hash INTEGER NOT NULL, "
+                       "func_count INTEGER NOT NULL, payload_hash INTEGER NOT NULL);"
+                       "CREATE TABLE IF NOT EXISTS semantic_func_memo("
+                       "project TEXT NOT NULL, ord INTEGER NOT NULL, qn TEXT NOT NULL, "
+                       "doc_hash INTEGER NOT NULL, sig INTEGER NOT NULL, ri_code BLOB NOT NULL, "
+                       "tfidf BLOB NOT NULL, PRIMARY KEY(project, ord)) WITHOUT ROWID;")) {
+        sqlite3_close(m->db);
+        m->db = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void sem_memo_free(sem_memo_t *m) {
+    if (m->db) {
+        sqlite3_close(m->db);
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, m->doc_hash);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)m->qns);
+    memset(m, 0, sizeof(*m));
+}
+
+/* Fold one function's stored payload into the integrity hash (catches a torn
+ * or hand-edited row that still carries the right doc_hash). */
+static uint64_t sem_memo_payload_fold(uint64_t h, uint64_t sig, const cbm_rsq_code_t *ri,
+                                      const void *tfidf, size_t tfidf_bytes) {
+    h = XXH3_64bits_withSeed(&sig, sizeof(sig), h);
+    h = XXH3_64bits_withSeed(ri, sizeof(*ri), h);
+    return XXH3_64bits_withSeed(tfidf, tfidf_bytes, h);
+}
+
+/* tfidf blob: tfidf_len int32 indices, then tfidf_len float weights. */
+static bool sem_memo_tfidf_decode(const unsigned char *blob, int bytes, cbm_sem_func_t *fn) {
+    if (bytes < 0 || bytes % SEM_MEMO_TFIDF_TERM_BYTES != 0) {
+        return false;
+    }
+    int len = bytes / SEM_MEMO_TFIDF_TERM_BYTES;
+    int *idx = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(len ? len : SKIP_ONE) * sizeof(int));
+    float *w = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(len ? len : SKIP_ONE) * sizeof(float));
+    if (!idx || !w) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, idx);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, w);
+        return false;
+    }
+    for (int k = 0; k < len; k++) {
+        int32_t i32 = 0;
+        memcpy(&i32, blob + (size_t)k * sizeof(int32_t), sizeof(i32));
+        idx[k] = (int)i32;
+    }
+    if (len) {
+        memcpy(w, blob + (size_t)len * sizeof(int32_t), (size_t)len * sizeof(float));
+    }
+    fn->tfidf_indices = idx;
+    fn->tfidf_weights = w;
+    fn->tfidf_len = len;
+    return true;
+}
+
+static void sem_memo_reset_funcs(cbm_sem_func_t *funcs, int func_count) {
+    for (int f = 0; f < func_count; f++) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_indices);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs[f].tfidf_weights);
+        funcs[f].tfidf_indices = NULL;
+        funcs[f].tfidf_weights = NULL;
+        funcs[f].tfidf_len = 0;
+        memset(&funcs[f].ri_code, 0, sizeof(funcs[f].ri_code));
+    }
+}
+
+/* Header row check: same version, parameters, document set and size. */
+static bool sem_memo_header_matches(sem_memo_t *m, int func_count, uint64_t *payload_hash) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(m->db,
+                           "SELECT version, params_hash, docset_hash, func_count, payload_hash "
+                           "FROM semantic_corpus_memo WHERE project = ?1",
+                           -1, &st, NULL) != SQLITE_OK) {
+        m->miss_why = "unreadable";
+        return false;
+    }
+    sqlite3_bind_text(st, SKIP_ONE, m->project, -1, SQLITE_STATIC);
+    bool ok = false;
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        m->miss_why = "absent";
+    } else if (sqlite3_column_int64(st, 0) != SEM_MEMO_VERSION) {
+        m->miss_why = "version";
+    } else if ((uint64_t)sqlite3_column_int64(st, 1) != m->params_hash) {
+        m->miss_why = "params";
+    } else if (sqlite3_column_int64(st, 3) != func_count) {
+        m->miss_why = "func_count";
+    } else if ((uint64_t)sqlite3_column_int64(st, 2) != m->docset_hash) {
+        m->miss_why = "docset";
+    } else {
+        *payload_hash = (uint64_t)sqlite3_column_int64(st, 4);
+        ok = true;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* Load the memo into funcs (tfidf, ri_code) and a fresh signatures array.
+ * True only when every row matches; otherwise funcs are left as phase 1b
+ * left them and *out_signatures stays NULL. */
+static bool sem_memo_load(sem_memo_t *m, cbm_sem_func_t *funcs, int func_count,
+                          uint64_t **out_signatures) {
+    *out_signatures = NULL;
+    uint64_t want_payload = 0;
+    if (!m->db || !sem_memo_header_matches(m, func_count, &want_payload)) {
+        return false;
+    }
+    uint64_t *sigs = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count * sizeof(uint64_t));
+    sqlite3_stmt *st = NULL;
+    if (!sigs || sqlite3_prepare_v2(m->db,
+                                    "SELECT ord, qn, doc_hash, sig, ri_code, tfidf "
+                                    "FROM semantic_func_memo WHERE project = ?1 ORDER BY ord",
+                                    -1, &st, NULL) != SQLITE_OK) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, sigs);
+        m->miss_why = "unreadable";
+        return false;
+    }
+    sqlite3_bind_text(st, SKIP_ONE, m->project, -1, SQLITE_STATIC);
+    uint64_t payload = 0;
+    int k = 0;
+    bool ok = true;
+    while (ok && sqlite3_step(st) == SQLITE_ROW) {
+        const char *qn = (const char *)sqlite3_column_text(st, 1);
+        const void *ri = sqlite3_column_blob(st, 4);
+        int ri_bytes = sqlite3_column_bytes(st, 4);
+        const unsigned char *tf = sqlite3_column_blob(st, 5);
+        int tf_bytes = sqlite3_column_bytes(st, 5);
+        if (k >= func_count || sqlite3_column_int64(st, 0) != k || !qn ||
+            strcmp(qn, m->qns[k]) != 0 || (uint64_t)sqlite3_column_int64(st, 2) != m->doc_hash[k] ||
+            !ri || ri_bytes != (int)sizeof(cbm_rsq_code_t) || (tf_bytes > 0 && !tf) ||
+            !sem_memo_tfidf_decode(tf, tf_bytes, &funcs[k])) {
+            ok = false;
+            break;
+        }
+        memcpy(&funcs[k].ri_code, ri, sizeof(cbm_rsq_code_t));
+        sigs[k] = (uint64_t)sqlite3_column_int64(st, 3);
+        payload = sem_memo_payload_fold(payload, sigs[k], &funcs[k].ri_code,
+                                        tf ? tf : (const void *)"", (size_t)tf_bytes);
+        k++;
+    }
+    sqlite3_finalize(st);
+    if (!ok || k != func_count || payload != want_payload) {
+        m->miss_why = ok && k == func_count ? "payload" : "rows";
+        sem_memo_reset_funcs(funcs, func_count);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, sigs);
+        return false;
+    }
+    *out_signatures = sigs;
+    return true;
+}
+
+/* Rewrite this project's memo from the values this run computed. Best
+ * effort: a failure rolls back and only costs the next run a miss. */
+static void sem_memo_save(sem_memo_t *m, const cbm_sem_func_t *funcs, const uint64_t *signatures,
+                          int func_count) {
+    if (!m->db || !signatures) {
+        return;
+    }
+    CBM_PROF_START(t_memo_save);
+    sqlite3_stmt *del_f = NULL;
+    sqlite3_stmt *del_c = NULL;
+    sqlite3_stmt *ins_f = NULL;
+    sqlite3_stmt *ins_c = NULL;
+    unsigned char *blob = NULL;
+    size_t blob_cap = 0;
+    bool ok = sem_memo_exec(m->db, "BEGIN IMMEDIATE;");
+    ok = ok &&
+         sqlite3_prepare_v2(m->db, "DELETE FROM semantic_func_memo WHERE project = ?1", -1, &del_f,
+                            NULL) == SQLITE_OK &&
+         sqlite3_prepare_v2(m->db, "DELETE FROM semantic_corpus_memo WHERE project = ?1", -1,
+                            &del_c, NULL) == SQLITE_OK &&
+         sqlite3_prepare_v2(m->db,
+                            "INSERT INTO semantic_func_memo(project, ord, qn, doc_hash, sig, "
+                            "ri_code, tfidf) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            -1, &ins_f, NULL) == SQLITE_OK &&
+         sqlite3_prepare_v2(m->db,
+                            "INSERT INTO semantic_corpus_memo(project, version, params_hash, "
+                            "docset_hash, func_count, payload_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                            -1, &ins_c, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(del_f, SKIP_ONE, m->project, -1, SQLITE_STATIC);
+        sqlite3_bind_text(del_c, SKIP_ONE, m->project, -1, SQLITE_STATIC);
+        ok = sqlite3_step(del_f) == SQLITE_DONE && sqlite3_step(del_c) == SQLITE_DONE;
+    }
+    uint64_t payload = 0;
+    for (int f = 0; ok && f < func_count; f++) {
+        int len = funcs[f].tfidf_len > 0 ? funcs[f].tfidf_len : 0;
+        size_t bytes = (size_t)len * (size_t)SEM_MEMO_TFIDF_TERM_BYTES;
+        if (bytes > blob_cap) {
+            unsigned char *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, blob, bytes);
+            if (!grown) {
+                ok = false;
+                break;
+            }
+            blob = grown;
+            blob_cap = bytes;
+        }
+        for (int k = 0; k < len; k++) {
+            int32_t i32 = (int32_t)funcs[f].tfidf_indices[k];
+            memcpy(blob + (size_t)k * sizeof(int32_t), &i32, sizeof(i32));
+        }
+        if (len) {
+            memcpy(blob + (size_t)len * sizeof(int32_t), funcs[f].tfidf_weights,
+                   (size_t)len * sizeof(float));
+        }
+        payload = sem_memo_payload_fold(payload, signatures[f], &funcs[f].ri_code,
+                                        len ? (const void *)blob : (const void *)"", bytes);
+        sqlite3_reset(ins_f);
+        sqlite3_bind_text(ins_f, 1, m->project, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins_f, 2, f);
+        sqlite3_bind_text(ins_f, 3, m->qns[f], -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins_f, 4, (sqlite3_int64)m->doc_hash[f]);
+        sqlite3_bind_int64(ins_f, 5, (sqlite3_int64)signatures[f]);
+        sqlite3_bind_blob(ins_f, 6, &funcs[f].ri_code, (int)sizeof(cbm_rsq_code_t), SQLITE_STATIC);
+        sqlite3_bind_blob(ins_f, 7, len ? (const void *)blob : (const void *)"", (int)bytes,
+                          SQLITE_TRANSIENT);
+        ok = sqlite3_step(ins_f) == SQLITE_DONE;
+    }
+    if (ok) {
+        sqlite3_bind_text(ins_c, 1, m->project, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins_c, 2, SEM_MEMO_VERSION);
+        sqlite3_bind_int64(ins_c, 3, (sqlite3_int64)m->params_hash);
+        sqlite3_bind_int64(ins_c, 4, (sqlite3_int64)m->docset_hash);
+        sqlite3_bind_int64(ins_c, 5, func_count);
+        sqlite3_bind_int64(ins_c, 6, (sqlite3_int64)payload);
+        ok = sqlite3_step(ins_c) == SQLITE_DONE;
+    }
+    sqlite3_finalize(del_f);
+    sqlite3_finalize(del_c);
+    sqlite3_finalize(ins_f);
+    sqlite3_finalize(ins_c);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, blob);
+    ok = ok && sem_memo_exec(m->db, "COMMIT;");
+    if (!ok) {
+        (void)sem_memo_exec(m->db, "ROLLBACK;");
+    }
+    cbm_log_info("pass.semantic.corpus_memo_saved", "ok", ok ? "true" : "false", "functions",
+                 itoa_log(func_count));
+    CBM_PROF_END_N("semantic_edges", "5m_corpus_memo_save", t_memo_save, func_count);
+}
+
+/* Set up the memo for this run: hash the documents, open the sidecar. False
+ * (memo unused) when the flag is off or anything is unavailable. */
+static bool sem_memo_prepare(sem_memo_t *m, const cbm_pipeline_ctx_t *ctx,
+                             const cbm_sem_config_t *cfg, const cbm_gbuf_node_t **node_ptrs,
+                             char **all_tokens, const size_t *offsets, const int *token_counts,
+                             int func_count) {
+    memset(m, 0, sizeof(*m));
+    m->project = ctx->project_name ? ctx->project_name : "";
+    m->params_hash = sem_memo_params_hash(cfg, ctx->mode);
+    if (!sem_memo_hash_docs(m, node_ptrs, all_tokens, offsets, token_counts, func_count) ||
+        !sem_memo_open(m, cbm_pipeline_db_path(ctx->pipeline))) {
+        cbm_log_info("pass.semantic.corpus_reuse", "hit", "0", "reason", "memo_unavailable");
+        sem_memo_free(m);
+        return false;
+    }
+    return true;
+}
+
 int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     /* Controlled by pipeline mode, not env var. Full and moderate run every
      * phase. Fast mode has no SEMANTICALLY_RELATED edges: it runs the pass
@@ -3501,6 +3895,17 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
         }
     }
     cbm_sem_corpus_t *corpus = NULL;
+    uint64_t *signatures = NULL;
+    sem_bucket_t **band_buckets = NULL;
+    /* Round 6c corpus memo: only the unbatched scoring path (the batched path
+     * never holds every token list at once). memo_hit means phases 3-5 were
+     * loaded, not computed; corpus stays NULL, which skips 3c/4's gbuf vector
+     * export and 6c -- the closure-delta publish reads neither (doc rows stay
+     * in place, cbm_delta_patch writes no vectors). */
+    sem_memo_t memo;
+    memset(&memo, 0, sizeof(memo));
+    bool memo_on = false;
+    bool memo_hit = false;
     int batch = sem_batch_size(func_count);
     if (batch < func_count) {
         corpus = run_token_phases_batched(gbuf, funcs, node_ptrs, token_counts, func_count, batch,
@@ -3511,31 +3916,51 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
         phase2_tokenize(node_ptrs, gbuf, &all_tokens, &tok_offsets, token_counts, func_count,
                         worker_count, token_pools);
         CBM_PROF_END_N("semantic_edges", "2_tokenize_parallel", t_phase2, func_count);
+        if (!doc_only && sem_persist_corpus_enabled()) {
+            CBM_PROF_START(t_memo_load);
+            memo_on = sem_memo_prepare(&memo, ctx, &cfg, node_ptrs, all_tokens, tok_offsets,
+                                       token_counts, func_count);
+            if (memo_on && ctx->delta_new_id_floor > 0) {
+                memo_hit = sem_memo_load(&memo, funcs, func_count, &signatures);
+                cbm_log_info("pass.semantic.corpus_reuse", "hit", memo_hit ? "1" : "0", "reason",
+                             memo_hit ? "match" : (memo.miss_why ? memo.miss_why : "rows"),
+                             "functions", itoa_log(func_count));
+            }
+            CBM_PROF_END_N("semantic_edges", "2m_corpus_memo_load", t_memo_load, func_count);
+        }
         cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
         sem_mem_mark("2_tokenize");
 
-        /* Phase 3: Build corpus (batch add), finalize, export enriched token vectors. */
-        corpus = run_corpus_phase(gbuf, all_tokens, tok_offsets, token_counts, func_count);
-        sem_mem_mark("3_corpus");
+        if (!memo_hit) {
+            /* Phase 3: Build corpus (batch add), finalize, export enriched token vectors. */
+            corpus = run_corpus_phase(gbuf, all_tokens, tok_offsets, token_counts, func_count);
+            sem_mem_mark("3_corpus");
 
-        /* Phase 4: Build per-function TF-IDF + RI vectors (PARALLEL) and store them. */
-        CBM_PROF_START(t_phase4);
-        phase4_build_and_store_vectors(gbuf, funcs, all_tokens, tok_offsets, token_counts, corpus,
-                                       func_count, worker_count);
-        CBM_PROF_END_N("semantic_edges", "4_build_and_store_vec", t_phase4, func_count);
-        sem_mem_mark("4_vectors");
+            /* Phase 4: Build per-function TF-IDF + RI vectors (PARALLEL) and store them. */
+            CBM_PROF_START(t_phase4);
+            phase4_build_and_store_vectors(gbuf, funcs, all_tokens, tok_offsets, token_counts,
+                                           corpus, func_count, worker_count);
+            CBM_PROF_END_N("semantic_edges", "4_build_and_store_vec", t_phase4, func_count);
+            sem_mem_mark("4_vectors");
+        }
     }
 
     cbm_log_info("pass.semantic.vectors_stored", "count", itoa_log(func_count));
 
-    uint64_t *signatures = NULL;
-    sem_bucket_t **band_buckets = NULL;
     int total_edges = 0;
     if (!doc_only) {
         /* Phase 5: LSH hyperplanes → signatures → buckets. */
         CBM_PROF_START(t_phase5);
-        phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
+        if (memo_hit) {
+            band_buckets = phase5_buckets_from_signatures(signatures, func_count);
+        } else {
+            phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
+        }
         CBM_PROF_END_N("semantic_edges", "5_lsh_build", t_phase5, func_count);
+        if (memo_on && !memo_hit) {
+            sem_memo_save(&memo, funcs, signatures, func_count);
+        }
+        sem_memo_free(&memo);
 
         cbm_log_info("pass.semantic.lsh_built", "functions", itoa_log(func_count), "bands",
                      itoa_log(SEM_LSH_BANDS));

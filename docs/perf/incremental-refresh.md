@@ -152,11 +152,11 @@ Findings:
 - Remaining ceiling with current design: ~2.0 s; sub-second needs in-place
   delta (no clone/seal/rename/`writes`), resident worker, persisted corpus.
 
-## Round 6c: persisted semantic corpus (design; implementation not landed)
+## Round 6c: persisted semantic corpus (implemented, flag default off)
 
-Branch `incr-r6c`. Flag planned: `CBM_SEM_PERSIST_CORPUS=1` (read like
-`CBM_SEM_DELTA_FULL` via `cbm_safe_getenv`), default off. No code yet: the
-findings below change the brief's premise, so the design is fixed here first.
+Design on branch `incr-r6c`; implementation on `incr-r6c2` (see "Round 6c
+implementation" below). Flag: `CBM_SEM_PERSIST_CORPUS=1` (read like
+`CBM_SEM_DELTA_FULL` via `cbm_safe_getenv`), default off.
 
 Findings (src/semantic/semantic.c, src/pipeline/pass_semantic_edges.c,
 src/pipeline/pipeline_delta.c):
@@ -214,3 +214,64 @@ Test plan: extend `pipeline_semantic_delta_closure_matches_full_scorer` with
 a third DB that runs the edit twice with the flag on (second run must log a
 memo hit) and compares SEMANTICALLY_RELATED rows to the flag-off DB with
 `sem_same_rows`. Suites: `pipeline`, `store_pragmas`.
+
+### Round 6c implementation
+
+Code: `src/pipeline/pass_semantic_edges.c` (`sem_memo_*`, wired into the
+unbatched branch of `cbm_pipeline_pass_semantic_edges`), plus the accessor
+`cbm_pipeline_db_path()` in `pipeline.c` / `pipeline_internal.h`.
+
+Toggle: set `CBM_SEM_PERSIST_CORPUS=1` in the indexer's environment (any
+non-empty value other than `0`); unset or `0` is today's path, byte for byte.
+To drop a memo, delete `<db>.semmemo`; the next flag-on run rewrites it.
+
+Deviation from the design: the two tables live in a sidecar SQLite file
+`<db_path>.semmemo`, not in the project database. The pass has no store
+handle, and the database file is replaced after the pass on both routes (the
+full route publishes a fresh dump; the delta route clones a staging database
+before the pass and publishes it over the live file), so rows written into it
+here would not survive. The memo validates itself by content, so it needs no
+graph generation. `semantic_corpus_memo` gained `payload_hash` (XXH3 over the
+stored sig/ri_code/tfidf bytes) to reject a torn or edited row.
+
+Behaviour:
+- Saved by every flag-on, non-doc-only, unbatched run that did not hit (full,
+  moderate or delta route), after phase 5 (`5m_corpus_memo_save` profile
+  mark, `pass.semantic.corpus_memo_saved` log).
+- Loaded only on the closure-delta route (`delta_new_id_floor > 0`). Every
+  check (version, `params_hash`, `func_count`, `docset_hash`, then per row
+  `ord`, qn, `doc_hash`, blob sizes, and `payload_hash`) must pass;
+  otherwise the run logs `pass.semantic.corpus_reuse hit=0 reason=<why>`,
+  computes as today, and rewrites the memo.
+- On a hit (`pass.semantic.corpus_reuse hit=1 reason=match`): phases 3
+  (corpus), 4 (TF-IDF/RI) and 5a/5b (hyperplanes, signatures) are skipped;
+  buckets are rebuilt from the loaded signatures (`phase5c`), then R4a's
+  closure scorer runs unchanged. The corpus stays NULL, which also skips the
+  3c token-vector and phase-4 node-vector export and phase 6c: the delta
+  publish reads none of them (`cbm_delta_patch` writes no vectors; doc
+  candidates stay in place), so output is identical to flag off.
+- `params_hash` also folds probes of the pretrained random-index table and the
+  RSQ rotation (`cbm_sem_random_index`/`cbm_rsq_encode` of a fixed token), so
+  a binary with different fixed tables does not reuse another binary's memo.
+  An algorithm change that keeps those probes equal (for example a new
+  enrichment formula) must bump `SEM_MEMO_VERSION`.
+
+Test: `pipeline_semantic_delta_closure_matches_full_scorer` gains a third DB
+(full index, warm-up edit that misses and saves, then the shared edit) that
+must take the closure route, log `hit=1`, and publish the same
+SEMANTICALLY_RELATED rows as the flag-off DB.
+
+Buckets (CruiseCameraConfig.as comment edit, refreshed repeatedly; the
+"before" figures are the Round 6 profile above):
+
+| bucket                         | flag off (before) | flag on, hit (after) |
+|--------------------------------|-------------------|----------------------|
+| 2 tokenize                     | ~37 ms            | pending measurement  |
+| 2m memo load (new)             | -                 | pending measurement  |
+| 3 corpus                       | ~87 ms            | skipped              |
+| 4 TF-IDF/RI vectors            | in ~104 ms (4+5)  | skipped              |
+| 5 LSH (5a/5b; 5c on hit)       | in ~104 ms (4+5)  | pending measurement  |
+| semantic pass total            | ~327 ms           | pending measurement  |
+
+The "after" column needs the prod build and the profile run (each over the
+3-minute worker cap); the primary fills it in.

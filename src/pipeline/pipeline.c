@@ -1680,6 +1680,10 @@ const char *cbm_pipeline_repo_path(const cbm_pipeline_t *p) {
     return p ? p->repo_path : NULL;
 }
 
+const char *cbm_pipeline_db_path(const cbm_pipeline_t *p) {
+    return p ? p->db_path : NULL;
+}
+
 const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeline_t *p) {
     return p && cbm_index_policy_discovery_enabled(&p->resource_policy) ? &p->resource_policy
                                                                         : NULL;
