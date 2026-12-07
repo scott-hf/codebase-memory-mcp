@@ -85,6 +85,20 @@ bool cbm_index_worker_active(void) {
     return g_worker_active;
 }
 
+static char g_worker_resident_dir[CBM_SZ_4K] = {0};
+
+void cbm_index_set_worker_resident_dir(const char *dir) {
+    if (dir && dir[0]) {
+        (void)snprintf(g_worker_resident_dir, sizeof(g_worker_resident_dir), "%s", dir);
+    } else {
+        g_worker_resident_dir[0] = '\0';
+    }
+}
+
+const char *cbm_index_worker_resident_dir(void) {
+    return g_worker_resident_dir[0] ? g_worker_resident_dir : NULL;
+}
+
 const char *cbm_index_worker_response_out(void) {
     return g_worker_response_out[0] ? g_worker_response_out : NULL;
 }
@@ -438,6 +452,13 @@ cbm_index_worker_argv_status_t cbm_index_worker_parse_process_argv(
         parsed.publish_fence_file = argv[next + 1];
         next += 2;
     }
+    if (next < argc && argv[next] && strcmp(argv[next], CBM_INDEX_WORKER_RESIDENT_ARG) == 0) {
+        if (next + 1 >= argc || !argv[next + 1] || !argv[next + 1][0]) {
+            return CBM_INDEX_WORKER_ARGV_INVALID;
+        }
+        parsed.resident_dir = argv[next + 1];
+        next += 2;
+    }
     if (next != argc) {
         return CBM_INDEX_WORKER_ARGV_INVALID;
     }
@@ -665,7 +686,7 @@ static void worker_log_last_phase(const char *log_path, char *out, size_t out_si
 
 enum {
     INDEX_WORKER_PATH_CAP = CBM_SZ_4K,
-    INDEX_WORKER_ARGV_CAP = 19,
+    INDEX_WORKER_ARGV_CAP = 21,
     INDEX_WORKER_SYNC_POLL_NS = 10000000,
     INDEX_WORKER_RELAY_LINES_PER_POLL = 64,
     INDEX_WORKER_RELAY_BYTES_PER_POLL = 64 * 1024,
@@ -750,6 +771,10 @@ struct cbm_index_worker_handle {
     atomic_int termination_reason;
     atomic_bool terminal;
     cbm_index_worker_result_t result;
+    /* Resident job channel (empty resident_dir: ordinary one-shot worker). */
+    char resident_dir[INDEX_WORKER_PATH_CAP];
+    bool job_active;
+    cbm_index_worker_result_t job_result;
 };
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -1211,6 +1236,7 @@ static int worker_start_internal(const char *args_json, size_t memory_budget_byt
                                  bool single_thread, const char *marker_file,
                                  const char *quarantine_file, cbm_proc_log_cb log_callback,
                                  void *log_context, uint64_t duration_origin_ms,
+                                 const char *resident_dir,
                                  cbm_index_worker_handle_t **handle_out) {
     if (handle_out) {
         *handle_out = NULL;
@@ -1297,6 +1323,12 @@ static int worker_start_internal(const char *args_json, size_t memory_budget_byt
         argv[argc++] = CBM_INDEX_WORKER_PUBLISH_FENCE_ARG;
         argv[argc++] = handle->publish_fence_path;
     }
+    if (resident_dir && resident_dir[0]) {
+        (void)snprintf(handle->resident_dir, sizeof(handle->resident_dir), "%s", resident_dir);
+        handle->job_active = true;
+        argv[argc++] = CBM_INDEX_WORKER_RESIDENT_ARG;
+        argv[argc++] = handle->resident_dir;
+    }
     argv[argc] = NULL;
 
     cbm_proc_opts_t options = {0};
@@ -1338,14 +1370,14 @@ int cbm_index_worker_start_with_log(const char *args_json, size_t memory_budget_
                                     const char *quarantine_file, cbm_proc_log_cb log_callback,
                                     void *log_context, cbm_index_worker_handle_t **handle_out) {
     return worker_start_internal(args_json, memory_budget_bytes, NULL, single_thread, marker_file,
-                                 quarantine_file, log_callback, log_context, 0, handle_out);
+                                 quarantine_file, log_callback, log_context, 0, NULL, handle_out);
 }
 
 int cbm_index_worker_start(const char *args_json, size_t memory_budget_bytes, bool single_thread,
                            const char *marker_file, const char *quarantine_file,
                            cbm_index_worker_handle_t **handle_out) {
     return worker_start_internal(args_json, memory_budget_bytes, NULL, single_thread, marker_file,
-                                 quarantine_file, NULL, NULL, 0, handle_out);
+                                 quarantine_file, NULL, NULL, 0, NULL, handle_out);
 }
 
 int cbm_index_worker_start_with_policy(const char *args_json, size_t memory_budget_bytes,
@@ -1355,7 +1387,7 @@ int cbm_index_worker_start_with_policy(const char *args_json, size_t memory_budg
                                        cbm_index_worker_handle_t **handle_out) {
     return worker_start_internal(args_json, memory_budget_bytes, resource_policy, single_thread,
                                  marker_file, quarantine_file, NULL, NULL, duration_origin_ms,
-                                 handle_out);
+                                 NULL, handle_out);
 }
 
 int cbm_index_worker_start_with_policy_log(const char *args_json, size_t memory_budget_bytes,
@@ -1367,7 +1399,7 @@ int cbm_index_worker_start_with_policy_log(const char *args_json, size_t memory_
                                            cbm_index_worker_handle_t **handle_out) {
     return worker_start_internal(args_json, memory_budget_bytes, resource_policy, single_thread,
                                  marker_file, quarantine_file, log_callback, log_context,
-                                 duration_origin_ms, handle_out);
+                                 duration_origin_ms, NULL, handle_out);
 }
 
 cbm_index_worker_poll_t cbm_index_worker_poll(cbm_index_worker_handle_t *handle,
@@ -1525,7 +1557,7 @@ static int worker_spawn_internal(const char *args_json,
     cbm_index_worker_handle_t *handle = NULL;
     if (worker_start_internal(args_json, 0, resource_policy, single_thread, marker_file,
                               quarantine_file, log_callback, log_context, duration_origin_ms,
-                              &handle) != 0) {
+                              NULL, &handle) != 0) {
         return -1;
     }
     const cbm_index_worker_result_t *cached = NULL;
@@ -1590,4 +1622,202 @@ void cbm_index_worker_result_free(cbm_index_worker_result_t *result) {
         free(result->response);
         result->response = NULL;
     }
+}
+
+/* ── Resident worker ──────────────────────────────────────────────── */
+
+bool cbm_index_resident_enabled(void) {
+    char value[CBM_SZ_32] = {0};
+    return cbm_safe_getenv("CBM_RESIDENT_WORKER", value, sizeof(value), NULL) &&
+           strcmp(value, "1") == 0;
+}
+
+uint32_t cbm_index_resident_idle_ms(void) {
+    enum { DEFAULT_IDLE_S = 120, MS_PER_SECOND = 1000, MIN_IDLE_MS = 1000 };
+    long seconds = 0;
+    uint64_t idle = (uint64_t)DEFAULT_IDLE_S * MS_PER_SECOND;
+    if (cbm_env_long("CBM_RESIDENT_WORKER_IDLE_S", &seconds) && seconds > 0 &&
+        seconds <= INT_MAX / MS_PER_SECOND) {
+        idle = (uint64_t)seconds * MS_PER_SECOND;
+    }
+    /* Never let an idle resident reach the no-progress (hang) timeout. */
+    uint64_t ceiling = (uint64_t)worker_quiet_timeout_ms() / 2U;
+    if (idle > ceiling) {
+        idle = ceiling;
+    }
+    if (idle < MIN_IDLE_MS) {
+        idle = MIN_IDLE_MS;
+    }
+    return (uint32_t)idle;
+}
+
+static bool resident_path(char *out, size_t cap, const char *dir, const char *name) {
+    int written = snprintf(out, cap, "%s/%s", dir, name);
+    return written > 0 && (size_t)written < cap;
+}
+
+static bool resident_done_path(const cbm_index_worker_handle_t *handle, char *out, size_t cap) {
+    int written = snprintf(out, cap, "%s%s", handle->response_path, CBM_INDEX_RESIDENT_DONE_SUFFIX);
+    return written > 0 && (size_t)written < cap;
+}
+
+int cbm_index_resident_start(const char *args_json, size_t memory_budget_bytes,
+                             cbm_proc_log_cb log_callback, void *log_context,
+                             cbm_index_worker_handle_t **handle_out) {
+    if (handle_out) {
+        *handle_out = NULL;
+    }
+    char reserve[INDEX_WORKER_PATH_CAP] = {0};
+    if (!worker_unique_file(reserve, sizeof(reserve), "resident")) {
+        return -1;
+    }
+    char dir[INDEX_WORKER_PATH_CAP];
+    int written = snprintf(dir, sizeof(dir), "%s.d", reserve);
+    (void)cbm_unlink(reserve);
+    if (written <= 0 || (size_t)written >= sizeof(dir) ||
+        !cbm_mkdir_p_ex(dir, 0700, CBM_MKDIR_FOLLOW_OWNED)) {
+        return -1;
+    }
+    /* No resource limit (the caller routes only unlimited requests here), so
+     * no publication fence; containment, quiet timeout and memory cap apply. */
+    int rc = worker_start_internal(args_json, memory_budget_bytes, NULL, false, NULL, NULL,
+                                   log_callback, log_context, 0, dir, handle_out);
+    if (rc != 0) {
+        (void)cbm_rmdir(dir);
+    }
+    return rc;
+}
+
+bool cbm_index_resident_idle_alive(cbm_index_worker_handle_t *handle) {
+    return handle && handle->resident_dir[0] && !handle->job_active && !handle->process_terminal &&
+           !atomic_load_explicit(&handle->terminal, memory_order_acquire) &&
+           atomic_load_explicit(&handle->termination_reason, memory_order_acquire) ==
+               INDEX_WORKER_TERMINATION_NONE &&
+           cbm_subprocess_root_running(handle->process);
+}
+
+int cbm_index_resident_submit(cbm_index_worker_handle_t *handle, const char *args_json,
+                              cbm_proc_log_cb log_callback, void *log_context) {
+    if (!cbm_index_resident_idle_alive(handle) || !args_json || !args_json[0]) {
+        return -1;
+    }
+    char response[INDEX_WORKER_PATH_CAP] = {0};
+    if (!worker_unique_file(response, sizeof(response), "response")) {
+        return -1;
+    }
+    char tmp[INDEX_WORKER_PATH_CAP];
+    char job[INDEX_WORKER_PATH_CAP];
+    if (!resident_path(tmp, sizeof(tmp), handle->resident_dir, "job.tmp") ||
+        !resident_path(job, sizeof(job), handle->resident_dir, CBM_INDEX_RESIDENT_JOB_FILE)) {
+        (void)cbm_unlink(response);
+        return -1;
+    }
+    FILE *file = cbm_fopen(tmp, "wb");
+    if (!file) {
+        (void)cbm_unlink(response);
+        return -1;
+    }
+    bool ok = fprintf(file, "%s\n%s", response, args_json) > 0;
+    ok = fclose(file) == 0 && ok;
+    if (!ok || cbm_rename_replace(tmp, job) != 0) {
+        (void)cbm_unlink(tmp);
+        (void)cbm_unlink(response);
+        return -1;
+    }
+    (void)snprintf(handle->response_path, sizeof(handle->response_path), "%s", response);
+    handle->log_callback = log_callback;
+    handle->log_context = log_context;
+    handle->job_active = true;
+    return 0;
+}
+
+cbm_index_worker_poll_t cbm_index_resident_poll(cbm_index_worker_handle_t *handle,
+                                                const cbm_index_worker_result_t **result_out,
+                                                bool *not_taken_out) {
+    if (result_out) {
+        *result_out = NULL;
+    }
+    if (not_taken_out) {
+        *not_taken_out = false;
+    }
+    if (!handle || !result_out || !handle->resident_dir[0]) {
+        return CBM_INDEX_WORKER_POLL_ERROR;
+    }
+    char done[INDEX_WORKER_PATH_CAP];
+    if (handle->job_active && !handle->process_terminal &&
+        atomic_load_explicit(&handle->termination_reason, memory_order_acquire) ==
+            INDEX_WORKER_TERMINATION_NONE &&
+        resident_done_path(handle, done, sizeof(done)) && cbm_file_exists(done)) {
+        if (!worker_relay_log(handle)) {
+            return CBM_INDEX_WORKER_POLL_RUNNING;
+        }
+        free(handle->job_result.response);
+        worker_result_init(&handle->job_result);
+        handle->job_result.outcome = CBM_PROC_CLEAN;
+        handle->job_result.exit_code = 0;
+        /* The job's own work is quiescent; the process stays contained. */
+        handle->job_result.tree_quiesced = true;
+        worker_response_read_status_t status;
+        handle->job_result.response = slurp_worker_response(handle->response_path, &status);
+        if (status == WORKER_RESPONSE_READ_TOO_LARGE) {
+            handle->job_result.response_rejected = true;
+            handle->job_result.outcome = CBM_PROC_EXIT_NONZERO;
+            handle->job_result.exit_code = -1;
+        } else if (!handle->job_result.response) {
+            handle->job_result.response_missing = true;
+            (void)snprintf(handle->job_result.worker_log, sizeof(handle->job_result.worker_log),
+                           "%s", handle->log_path);
+        }
+        (void)cbm_unlink(done);
+        (void)cbm_unlink(handle->response_path);
+        handle->job_active = false;
+        /* The request sink belongs to this job only; an idle resident relays
+         * nowhere until the next submit installs a new one. */
+        handle->log_callback = NULL;
+        handle->log_context = NULL;
+        *result_out = &handle->job_result;
+        return CBM_INDEX_WORKER_POLL_TERMINAL;
+    }
+    cbm_index_worker_poll_t state = cbm_index_worker_poll(handle, result_out);
+    if (state == CBM_INDEX_WORKER_POLL_TERMINAL && handle->job_active) {
+        char job[INDEX_WORKER_PATH_CAP];
+        if (not_taken_out &&
+            resident_path(job, sizeof(job), handle->resident_dir, CBM_INDEX_RESIDENT_JOB_FILE)) {
+            *not_taken_out = cbm_file_exists(job);
+        }
+        handle->job_active = false;
+    }
+    return state;
+}
+
+void cbm_index_resident_retire(cbm_index_worker_handle_t *handle) {
+    enum { RETIRE_WAIT_MS = 10000, RETIRE_STEP_US = 2000 };
+    if (!handle) {
+        return;
+    }
+    handle->log_callback = NULL;
+    handle->log_context = NULL;
+    if (!atomic_load_explicit(&handle->terminal, memory_order_acquire)) {
+        (void)cbm_index_worker_request_cancel(handle);
+    }
+    uint64_t deadline = worker_resource_now_ms() + RETIRE_WAIT_MS;
+    const cbm_index_worker_result_t *ignored = NULL;
+    while (cbm_index_worker_poll(handle, &ignored) != CBM_INDEX_WORKER_POLL_TERMINAL) {
+        if (worker_resource_now_ms() >= deadline) {
+            cbm_log_error("index.supervisor.resident_retire_timeout", "log", handle->log_path);
+            return; /* leak the handle rather than free a live supervisor */
+        }
+        cbm_usleep(RETIRE_STEP_US);
+    }
+    char path[INDEX_WORKER_PATH_CAP];
+    const char *names[] = {CBM_INDEX_RESIDENT_JOB_FILE, CBM_INDEX_RESIDENT_TAKEN_FILE, "job.tmp"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (resident_path(path, sizeof(path), handle->resident_dir, names[i])) {
+            (void)cbm_unlink(path);
+        }
+    }
+    (void)cbm_rmdir(handle->resident_dir);
+    free(handle->job_result.response);
+    handle->job_result.response = NULL;
+    cbm_index_worker_destroy(handle);
 }

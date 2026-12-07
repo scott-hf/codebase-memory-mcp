@@ -23,6 +23,7 @@
 #include "mcp/mcp_internal.h"
 #include "pipeline/pipeline.h"
 #include "store/graph_mem.h"
+#include "ui/http_server.h" /* resident worker: exe stamp */
 #include "ui/config.h"
 #include "watcher/watcher.h"
 
@@ -357,8 +358,26 @@ static void application_project_lock_release_fully(cbm_project_lock_lease_t **le
 }
 
 typedef struct {
+    bool ok;
+    int64_t size;
+    int64_t mtime_ns;
+} application_file_stamp_t;
+
+static bool application_regular_db_exists(const char *project);
+
+typedef struct {
     cbm_index_worker_handle_t *handle;
     char *project;
+    /* Resident worker route (CBM_RESIDENT_WORKER=1); all zero otherwise. */
+    bool resident;
+    bool resident_ok;
+    bool fallback_failed;
+    size_t budget;
+    char *args_json;
+    uint64_t duration_origin_ms;
+    cbm_index_resource_policy_t policy;
+    application_file_stamp_t exe;
+    cbm_index_worker_result_t failed;
 } application_default_worker_t;
 
 static char *application_index_project_key(const char *root_path, const char *args_json);
@@ -383,6 +402,221 @@ static void application_worker_diagnostic(const char *line, void *context) {
     }
 }
 
+
+/* ── Resident index worker (CBM_RESIDENT_WORKER=1) ─────────────────────
+ * Small fast/moderate refreshes of an already-indexed project reuse one
+ * contained worker process per project instead of spawning a new one. The
+ * process is the same supervised worker (Job Object memory cap, quiet timeout,
+ * crash containment, cancel kills its tree, maintenance observer, cohort
+ * lease); only exe load, process init and exit/reap are saved. A resident is
+ * reused only while it is idle, well inside its idle window, and its exe, DB
+ * and memory slice are unchanged; anything else retires it. A job the
+ * resident never claimed falls back to an ordinary worker spawn. */
+
+typedef struct {
+    char *project;
+    cbm_index_worker_handle_t *handle;
+    uint64_t last_used_ms;
+    application_file_stamp_t exe;
+    application_file_stamp_t db;
+    size_t budget;
+} application_resident_slot_t;
+
+enum { APPLICATION_RESIDENT_SLOTS = 4 };
+static application_resident_slot_t g_application_residents[APPLICATION_RESIDENT_SLOTS];
+static atomic_flag g_application_resident_lock = ATOMIC_FLAG_INIT;
+
+static void application_resident_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_application_resident_lock, memory_order_acquire)) {
+        cbm_usleep(1000);
+    }
+}
+
+static void application_resident_unlock(void) {
+    atomic_flag_clear_explicit(&g_application_resident_lock, memory_order_release);
+}
+
+static application_file_stamp_t application_file_stamp(const char *path) {
+    application_file_stamp_t stamp = {0};
+    cbm_path_info_t info;
+    if (path && path[0] && cbm_path_info_utf8(path, &info) == CBM_PATH_INFO_OK &&
+        info.is_regular) {
+        stamp.ok = true;
+        stamp.size = info.size;
+        stamp.mtime_ns = info.mtime_ns;
+    }
+    return stamp;
+}
+
+static bool application_file_stamp_equal(application_file_stamp_t a, application_file_stamp_t b) {
+    return a.ok && b.ok && a.size == b.size && a.mtime_ns == b.mtime_ns;
+}
+
+static application_file_stamp_t application_exe_stamp(void) {
+    char self[APPLICATION_PATH_CAP] = {0};
+    if (!cbm_http_server_resolve_binary_path(NULL, self, sizeof(self))) {
+        return (application_file_stamp_t){0};
+    }
+    return application_file_stamp(self);
+}
+
+static application_file_stamp_t application_db_stamp(const char *project) {
+    const char *cache = cbm_resolve_cache_dir();
+    char path[APPLICATION_PATH_CAP];
+    int written = cache && project ? snprintf(path, sizeof(path), "%s/%s.db", cache, project) : 0;
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return (application_file_stamp_t){0};
+    }
+    return application_file_stamp(path);
+}
+
+static void application_resident_log(const char *event, const char *project, const char *reason) {
+    cbm_log_info(event, "project", project ? project : "", "reason", reason ? reason : "");
+}
+
+/* Remove and return the parked resident for project (NULL handle if none). */
+static application_resident_slot_t application_resident_take(const char *project) {
+    application_resident_slot_t taken = {0};
+    application_resident_lock();
+    for (size_t i = 0; i < APPLICATION_RESIDENT_SLOTS; i++) {
+        application_resident_slot_t *slot = &g_application_residents[i];
+        if (slot->handle && slot->project && project && strcmp(slot->project, project) == 0) {
+            taken = *slot;
+            memset(slot, 0, sizeof(*slot));
+            break;
+        }
+    }
+    application_resident_unlock();
+    return taken;
+}
+
+static void application_resident_slot_retire(application_resident_slot_t *slot, const char *reason) {
+    if (slot->handle) {
+        application_resident_log("daemon.resident.retire", slot->project, reason);
+        cbm_index_resident_retire(slot->handle);
+    }
+    free(slot->project);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void application_resident_retire_all(void) {
+    for (;;) {
+        application_resident_slot_t slot = {0};
+        application_resident_lock();
+        for (size_t i = 0; i < APPLICATION_RESIDENT_SLOTS; i++) {
+            if (g_application_residents[i].handle) {
+                slot = g_application_residents[i];
+                memset(&g_application_residents[i], 0, sizeof(g_application_residents[i]));
+                break;
+            }
+        }
+        application_resident_unlock();
+        if (!slot.handle) {
+            return;
+        }
+        application_resident_slot_retire(&slot, "shutdown");
+    }
+}
+
+/* Only an unlimited, non-recovery fast/moderate refresh of an indexed project.
+ * Resource limits need a per-spawn publication fence, recovery runs carry
+ * marker/quarantine files, and a full index is the invalidating case. */
+static bool application_resident_eligible(const char *mode,
+                                          const cbm_index_resource_policy_t *policy,
+                                          const char *marker_file, const char *quarantine_file,
+                                          const char *project) {
+    return !marker_file && !quarantine_file && !cbm_index_policy_worker_enabled(policy) && mode &&
+           (strcmp(mode, "fast") == 0 || strcmp(mode, "moderate") == 0) && project &&
+           application_regular_db_exists(project);
+}
+
+static int application_resident_begin(application_default_worker_t *worker, const char *args_json,
+                                      size_t memory_budget_bytes) {
+    application_file_stamp_t exe = application_exe_stamp();
+    application_resident_slot_t slot = application_resident_take(worker->project);
+    if (slot.handle) {
+        const char *stale = NULL;
+        uint64_t idle_ms = cbm_index_resident_idle_ms();
+        if (cbm_now_ms() - slot.last_used_ms >= idle_ms / 2U) {
+            stale = "idle_window";
+        } else if (slot.budget != memory_budget_bytes) {
+            stale = "budget";
+        } else if (!application_file_stamp_equal(slot.exe, exe)) {
+            stale = "exe_changed";
+        } else if (!application_file_stamp_equal(slot.db, application_db_stamp(worker->project))) {
+            stale = "db_changed";
+        } else if (!cbm_index_resident_idle_alive(slot.handle)) {
+            stale = "not_alive";
+        } else if (cbm_index_resident_submit(slot.handle, args_json, application_worker_diagnostic,
+                                             worker) != 0) {
+            stale = "submit_failed";
+        }
+        if (!stale) {
+            worker->handle = slot.handle;
+            worker->resident = true;
+            worker->exe = slot.exe;
+            free(slot.project);
+            application_resident_log("daemon.resident.reuse", worker->project, "idle");
+            return 0;
+        }
+        application_resident_slot_retire(&slot, stale);
+    }
+    int rc = cbm_index_resident_start(args_json, memory_budget_bytes, application_worker_diagnostic,
+                                      worker, &worker->handle);
+    if (rc == 0) {
+        worker->resident = true;
+        worker->exe = exe;
+        application_resident_log("daemon.resident.spawn", worker->project, "cold");
+    }
+    return rc;
+}
+
+/* Park a resident whose job ended cleanly; false means the caller retires it. */
+static bool application_resident_park(application_default_worker_t *worker) {
+    if (!worker->project || !cbm_index_resident_idle_alive(worker->handle)) {
+        return false;
+    }
+    size_t project_len = strlen(worker->project);
+    char *project = malloc(project_len + 1);
+    if (!project) {
+        return false;
+    }
+    memcpy(project, worker->project, project_len + 1);
+    application_resident_slot_t fresh = {
+        .project = project,
+        .handle = worker->handle,
+        .last_used_ms = cbm_now_ms(),
+        .exe = worker->exe,
+        .db = application_db_stamp(worker->project),
+        .budget = worker->budget,
+    };
+    bool parked = false;
+    application_resident_lock();
+    bool duplicate = false;
+    for (size_t i = 0; i < APPLICATION_RESIDENT_SLOTS; i++) {
+        const application_resident_slot_t *slot = &g_application_residents[i];
+        duplicate = duplicate || (slot->handle && slot->project && strcmp(slot->project, project) == 0);
+    }
+    for (size_t i = 0; !duplicate && i < APPLICATION_RESIDENT_SLOTS; i++) {
+        if (!g_application_residents[i].handle) {
+            g_application_residents[i] = fresh;
+            parked = true;
+            break;
+        }
+    }
+    application_resident_unlock();
+    if (!parked) {
+        free(project);
+    }
+    return parked;
+}
+
+static bool application_resident_result_ok(const cbm_index_worker_result_t *result) {
+    return result && result->outcome == CBM_PROC_CLEAN && result->exit_code == 0 &&
+           !result->cancellation_requested && result->response && !result->response_rejected &&
+           !result->response_missing;
+}
+
 static int application_worker_start_default(void *context, const char *args_json,
                                             size_t memory_budget_bytes, const char *marker_file,
                                             const char *quarantine_file,
@@ -405,7 +639,33 @@ static int application_worker_start_default(void *context, const char *args_json
                                             cbm_json_writer_allocator(), NULL);
     const char *root = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(args_doc), "repo_path"));
     worker->project = application_index_project_key(root, args_json);
+    bool resident = false;
+    if (cbm_index_resident_enabled()) {
+        const char *mode = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(args_doc), "mode"));
+        resident = application_resident_eligible(mode, &resource_policy, marker_file,
+                                                 quarantine_file, worker->project);
+        if (!resident && worker->project) {
+            /* A full or recovery index of this project invalidates its resident. */
+            application_resident_slot_t stale = application_resident_take(worker->project);
+            application_resident_slot_retire(&stale, "ineligible_request");
+        }
+    }
     yyjson_doc_free(args_doc);
+    if (resident) {
+        size_t args_len = strlen(args_json);
+        worker->args_json = malloc(args_len + 1);
+        if (worker->args_json) {
+            memcpy(worker->args_json, args_json, args_len + 1);
+            worker->budget = memory_budget_bytes;
+            worker->duration_origin_ms = duration_origin_ms;
+            worker->policy = resource_policy;
+            if (application_resident_begin(worker, args_json, memory_budget_bytes) == 0) {
+                *worker_out = worker;
+                return 0;
+            }
+            application_resident_log("daemon.resident.fallback", worker->project, "start_failed");
+        }
+    }
     int result = cbm_index_worker_start_with_policy_log(
         args_json, memory_budget_bytes, &resource_policy, false, marker_file, quarantine_file,
         application_worker_diagnostic, worker, duration_origin_ms, &worker->handle);
@@ -423,7 +683,45 @@ static cbm_index_worker_poll_t application_worker_poll_default(
     const cbm_index_worker_result_t **result_out) {
     (void)context;
     application_default_worker_t *worker = opaque;
-    return cbm_index_worker_poll(worker->handle, result_out);
+    if (worker->fallback_failed) {
+        *result_out = &worker->failed;
+        return CBM_INDEX_WORKER_POLL_TERMINAL;
+    }
+    if (!worker->resident) {
+        return cbm_index_worker_poll(worker->handle, result_out);
+    }
+    bool not_taken = false;
+    cbm_index_worker_poll_t state = cbm_index_resident_poll(worker->handle, result_out, &not_taken);
+    if (state != CBM_INDEX_WORKER_POLL_TERMINAL) {
+        return state;
+    }
+    if (not_taken) {
+        /* The resident ended before claiming this job: nothing ran, so the
+         * ordinary one-shot worker takes it with the same request. */
+        *result_out = NULL;
+        application_resident_log("daemon.resident.fallback", worker->project, "not_taken");
+        cbm_index_resident_retire(worker->handle);
+        worker->handle = NULL;
+        worker->resident = false;
+        if (cbm_index_worker_start_with_policy_log(
+                worker->args_json, worker->budget, &worker->policy, false, NULL, NULL,
+                application_worker_diagnostic, worker, worker->duration_origin_ms,
+                &worker->handle) != 0) {
+            memset(&worker->failed, 0, sizeof(worker->failed));
+            worker->failed.outcome = CBM_PROC_SPAWN_FAILED;
+            worker->failed.exit_code = -1;
+            worker->fallback_failed = true;
+            *result_out = &worker->failed;
+            return CBM_INDEX_WORKER_POLL_TERMINAL;
+        }
+        return CBM_INDEX_WORKER_POLL_RUNNING;
+    }
+    worker->resident_ok = application_resident_result_ok(*result_out);
+    if (worker->resident_ok) {
+        cbm_log_info("index.supervisor.resident_job_done", "project",
+                     worker->project ? worker->project : "");
+    }
+    return state;
 }
 
 static bool application_worker_cancel_default(void *context,
@@ -444,7 +742,16 @@ static void application_worker_destroy_default(void *context,
                                                cbm_daemon_application_worker_t opaque) {
     (void)context;
     application_default_worker_t *worker = opaque;
-    cbm_index_worker_destroy(worker->handle);
+    if (worker->resident && worker->handle) {
+        if (!worker->resident_ok || !application_resident_park(worker)) {
+            application_resident_log("daemon.resident.retire", worker->project,
+                                     worker->resident_ok ? "no_slot" : "job_not_clean");
+            cbm_index_resident_retire(worker->handle);
+        }
+    } else {
+        cbm_index_worker_destroy(worker->handle);
+    }
+    free(worker->args_json);
     free(worker->project);
     cbm_free(CBM_MEM_CLASS_OTHER, worker);
 }
@@ -3962,6 +4269,7 @@ bool cbm_daemon_application_shutdown(cbm_daemon_application_t *application, uint
     if (!application) {
         return false;
     }
+    application_resident_retire_all();
     uint64_t deadline = application_deadline_after(timeout_ms);
     cbm_mutex_lock(&application->mutex);
     application->stopping = true;
@@ -4021,6 +4329,7 @@ bool cbm_daemon_application_free_with_timeout(cbm_daemon_application_t *applicat
     if (!application) {
         return true;
     }
+    application_resident_retire_all();
     if (!cbm_daemon_application_shutdown(application, timeout_ms)) {
         /* Never detach/free live job threads. The caller must retain the
          * application and retry shutdown after the containment failure is
