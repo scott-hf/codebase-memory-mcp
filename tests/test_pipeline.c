@@ -4665,6 +4665,51 @@ TEST(pipeline_incremental_repoints_call_reference_without_stale_edge) {
     PASS();
 }
 
+/* A fast request over a stored full generation runs at the stored (effective)
+ * full coverage. A one-file edit must take incremental closure repair, not a
+ * forced full rebuild, and must leave the stored coverage at full. */
+TEST(pipeline_promoted_mode_one_file_edit_takes_closure_repair) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_promo_incr_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char initial_source[] = "package refs\n"
+                                         "func alphaPromoTarget() {}\n"
+                                         "func promoSite() { alphaPromoTarget() }\n";
+    static const char edited_source[] = "package refs\n"
+                                        "func alphaPromoTarget() {}\n"
+                                        "func promoSite() { alphaPromoTarget(); }\n";
+    write_temp_file(tmp, "refs.go", initial_source);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/promo_incremental.db", tmp);
+
+    cbm_pipeline_t *first = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(first);
+    ASSERT_EQ(cbm_pipeline_run(first), 0);
+    cbm_pipeline_free(first);
+
+    write_temp_file(tmp, "refs.go", edited_source);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *second = cbm_pipeline_new(tmp, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(second);
+    ASSERT_EQ(cbm_pipeline_run(second), 0);
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, cbm_pipeline_project_name(second), &meta),
+              CBM_STORE_OK);
+    ASSERT_NOT_NULL(meta.index_mode);
+    ASSERT_STR_EQ(meta.index_mode, "full");
+    cbm_store_coverage_meta_clear(&meta);
+    cbm_store_close(store);
+    cbm_pipeline_free(second);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* #1419: every index publishes through a private staging DB in WAL mode that
  * cbm_store_seal_for_atomic_publish() checkpoints at synchronous=FULL and
  * switches to DELETE mode before the atomic rename. A crash before that rename
@@ -40772,6 +40817,7 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
+    RUN_TEST(pipeline_promoted_mode_one_file_edit_takes_closure_repair);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);
     RUN_TEST(incremental_k8s_edits_reach_other_files);
     RUN_TEST(incremental_shell_deploy_edit_keeps_its_edges);

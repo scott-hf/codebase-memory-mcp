@@ -4540,26 +4540,11 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
-    /* Check for existing DB → try incremental or delete for reindex */
-    rc = p->frozen && !p->frozen->base_db_path
-             ? CBM_PIPELINE_FORCE_FULL_REINDEX
-             : try_incremental_or_delete_db(p, files, file_count, baseline_manifest, baseline_count,
-                                            mode_promoted);
-    if (p->frozen && rc >= 0) {
-        p->frozen->route = CBM_PIPELINE_FROZEN_ROUTE_INCREMENTAL;
-    }
-    if (rc == CBM_PIPELINE_ABORT_PRESERVE_DB || rc == CBM_PIPELINE_PERSIST_FAILED) {
-        goto cleanup;
-    }
-    if (rc >= 0) {
-        goto cleanup;
-    }
-    if (rc != CBM_PIPELINE_FORCE_FULL_REINDEX) {
-        goto cleanup;
-    }
-
-    /* A changed downgrade rebuilds the complete graph at the stored effective
-     * mode. Keep the requested discovery lists to report the caller's scope. */
+    /* A requested mode below the stored coverage runs at the stored effective
+     * mode. Rediscover at that mode BEFORE routing so a manifest delta can take
+     * incremental closure repair (the file list matches the effective-mode
+     * baseline manifest) instead of forcing a full rebuild. Keep the requested
+     * discovery lists to report the caller's scope. */
     if (mode_promoted) {
         cbm_discover_free(files, file_count);
         files = NULL;
@@ -4591,6 +4576,25 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
             goto cleanup;
         }
     }
+
+    /* Check for existing DB → try incremental or delete for reindex */
+    rc = p->frozen && !p->frozen->base_db_path
+             ? CBM_PIPELINE_FORCE_FULL_REINDEX
+             : try_incremental_or_delete_db(p, files, file_count, baseline_manifest, baseline_count,
+                                            false);
+    if (p->frozen && rc >= 0) {
+        p->frozen->route = CBM_PIPELINE_FROZEN_ROUTE_INCREMENTAL;
+    }
+    if (rc == CBM_PIPELINE_ABORT_PRESERVE_DB || rc == CBM_PIPELINE_PERSIST_FAILED) {
+        goto cleanup;
+    }
+    if (rc >= 0) {
+        goto cleanup;
+    }
+    if (rc != CBM_PIPELINE_FORCE_FULL_REINDEX) {
+        goto cleanup;
+    }
+
     cbm_log_info("pipeline.route", "path", "full");
 
     /* Phase 2: Create graph buffer and registry */
