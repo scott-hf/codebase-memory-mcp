@@ -591,6 +591,13 @@ typedef struct {
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
     struct cbm_site_scope *site_scope;
+
+    /* Closure-delta route only (0 elsewhere): the highest database node id
+     * that existed before the repair. ctx->gbuf holds PROXY nodes (id <= this)
+     * for every unchanged symbol and real nodes (id > this) for the repaired
+     * files; cbm_delta_patch drops any edge whose endpoints are both proxies,
+     * so a post-pass with no real function in the buffer cannot add an edge. */
+    int64_t delta_new_id_floor;
 } cbm_pipeline_ctx_t;
 
 /* The set for cbm_pipeline_ctx_t.indexed_files: every rel_path of `files`
@@ -1695,6 +1702,18 @@ void cbm_pipeline_importance_append_prop(cbm_gbuf_node_t *node, double score);
  * re-linked inbound edges. Returns 0 on success; the caller treats failure as
  * a delta-route failure and falls back to a full rebuild. */
 int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *project);
+
+/* Delta form of the above for a one-file closure repair: rescore only the
+ * symbols whose inputs the repair can have moved (see pass_importance.c).
+ * dirty_capture runs on the staging store BEFORE the purge (paths = purged
+ * files) and records the old edge targets, old names and the edge-id floor;
+ * recompute_delta runs AFTER cbm_delta_patch with new_id_floor = the
+ * pre-repair max node id. Both return 0 on success; failure is a delta-route
+ * failure (full rebuild). */
+int cbm_pipeline_importance_dirty_capture(cbm_store_t *store, const char *project,
+                                          const char *const *paths, int path_count);
+int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *project,
+                                            int64_t new_id_floor);
 
 /* transitive_loop_depth/recursive over the complete staging store of the
  * closure-delta route (the in-memory pass's traversal, gathered from SQL).

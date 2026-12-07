@@ -2390,9 +2390,35 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
  * and no project-wide edges, so an in-memory score there would read a
  * near-zero in-degree and cbm_delta_patch would persist it. That route scores
  * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store. */
+/* Closure-delta route: does the buffer hold a Function/Method of a repaired
+ * file (id above the pre-repair watermark)? Without one, every pair the
+ * similarity / semantic passes could score is proxy-proxy, and cbm_delta_patch
+ * discards an edge whose endpoints both pre-existed, so the passes cannot
+ * change the stored graph. Other routes (floor 0) always answer true. */
+static bool incr_delta_has_new_function(const cbm_pipeline_ctx_t *ctx) {
+    if (ctx->delta_new_id_floor <= 0) {
+        return true;
+    }
+    static const char *const labels[] = {"Function", "Method"};
+    for (int li = 0; li < 2; li++) {
+        const cbm_gbuf_node_t **nodes = NULL;
+        int n = 0;
+        if (cbm_gbuf_find_by_label(ctx->gbuf, labels[li], &nodes, &n) != 0) {
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            if (nodes[i]->id > ctx->delta_new_id_floor) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
                           const char *project, bool score_importance) {
     struct timespec t;
+    const bool delta_no_new_funcs = !incr_delta_has_new_function(ctx);
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int rc = cbm_pipeline_pass_tests(ctx, changed_files, ci);
@@ -2436,7 +2462,7 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes.
      * Fast mode runs the semantic pass only for doc -> code candidates
      * (doc_candidates explicitly on), doc-only: no edges. */
-    if (ctx->mode <= CBM_MODE_MODERATE) {
+    if (ctx->mode <= CBM_MODE_MODERATE && !delta_no_new_funcs) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_pipeline_pass_similarity(ctx);
         cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
@@ -2445,7 +2471,10 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
             return rc < 0 ? rc : CBM_NOT_FOUND;
         }
     }
-    if (ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
+    /* Doc candidates are not edges: they link the repaired files' sections to
+     * functions, so that mode still runs the pass. */
+    if ((ctx->mode <= CBM_MODE_MODERATE && !delta_no_new_funcs) ||
+        cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_pipeline_pass_semantic_edges(ctx);
         cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
@@ -4191,6 +4220,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     for (int i = 0; i < deleted_count; i++) {
         purge_paths[ci + i] = deleted[i];
     }
+    if (cbm_pipeline_importance_dirty_capture(staging, project, purge_paths, purge_count) != 0) {
+        goto out;
+    }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
@@ -4389,6 +4421,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
+        .delta_new_id_floor = max_db_id > 0 ? max_db_id : 0,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
@@ -4502,7 +4535,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                  itoa_buf((int)elapsed_ms(t)));
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_pipeline_importance_recompute_store(staging, project) != 0) {
+    if (cbm_pipeline_importance_recompute_delta(staging, project, max_db_id) != 0) {
         cbm_log_error("delta.err", "phase", "importance_recompute");
         goto out;
     }

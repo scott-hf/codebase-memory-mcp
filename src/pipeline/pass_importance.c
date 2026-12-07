@@ -554,3 +554,124 @@ int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *proj
     cbm_log_info("pass.importance_store", "symbols", itoa_imp(rows));
     return 0;
 }
+
+/* ── Store-level DELTA recompute (closure-delta incremental) ──────────
+ *
+ * Same rule, same UDFs, same aggregates as the whole-project recompute above;
+ * only the rows written differ. A symbol's score reads three inputs: its
+ * in-degree over CALLS/USAGE, its TESTS in-degree, and the number of distinct
+ * files its NAME is defined in. A one-file repair moves those for exactly:
+ *   - the new nodes (id above the pre-repair watermark),
+ *   - the targets of an edge the repair removed (edges out of a purged file;
+ *     captured before the purge) or added (edge id above the pre-patch floor),
+ *   - every node sharing a name with a node the repair removed or added.
+ * Every other row keeps the value the previous run stored, which is what the
+ * whole-project recompute would write back. */
+
+static const char *const kImpDirtyDDL =
+    "CREATE TEMP TABLE IF NOT EXISTS cbm_imp_dirty_ids(id INTEGER PRIMARY KEY);"
+    "CREATE TEMP TABLE IF NOT EXISTS cbm_imp_dirty_names(name TEXT PRIMARY KEY);"
+    "CREATE TEMP TABLE IF NOT EXISTS cbm_imp_floor(edge_floor INTEGER);"
+    "DELETE FROM cbm_imp_dirty_ids;DELETE FROM cbm_imp_dirty_names;DELETE FROM cbm_imp_floor;";
+
+int cbm_pipeline_importance_dirty_capture(cbm_store_t *store, const char *project,
+                                          const char *const *paths, int path_count) {
+    sqlite3 *db = store && project ? cbm_store_get_db(store) : NULL;
+    if (!db || sqlite3_exec(db, kImpDirtyDDL, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(db, "INSERT INTO cbm_imp_floor SELECT COALESCE(MAX(id), 0) FROM edges", NULL,
+                     NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_stmt *names = NULL;
+    sqlite3_stmt *ids = NULL;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "INSERT OR IGNORE INTO cbm_imp_dirty_names SELECT name FROM nodes"
+                                 " WHERE project = ?1 AND file_path = ?2 AND name IS NOT NULL",
+                                 -1, &names, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(
+                  db,
+                  "INSERT OR IGNORE INTO cbm_imp_dirty_ids SELECT e.target_id FROM nodes s"
+                  " JOIN edges e ON e.source_id = s.id"
+                  " WHERE s.project = ?1 AND s.file_path = ?2 AND e.project = ?1"
+                  " AND e.type IN ('CALLS','USAGE','TESTS')",
+                  -1, &ids, NULL) == SQLITE_OK;
+    for (int i = 0; ok && i < path_count; i++) {
+        sqlite3_stmt *both[2] = {names, ids};
+        for (int k = 0; ok && k < 2; k++) {
+            sqlite3_reset(both[k]);
+            sqlite3_bind_text(both[k], 1, project, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(both[k], 2, paths[i], -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(both[k]) == SQLITE_DONE;
+        }
+    }
+    sqlite3_finalize(names);
+    sqlite3_finalize(ids);
+    return ok ? 0 : -1;
+}
+
+static const char *const kImportanceDeltaSQL =
+    "UPDATE nodes SET properties = COALESCE(cbm_imp_set(properties,"
+    " cbm_imp_score(name, file_path,"
+    "  (SELECT COUNT(*) FROM edges e WHERE e.project = ?1 AND e.target_id = nodes.id"
+    "   AND e.type IN ('CALLS','USAGE')),"
+    "  (SELECT COUNT(DISTINCT n2.file_path) FROM nodes n2 WHERE n2.project = ?1"
+    "   AND n2.name = nodes.name),"
+    "  EXISTS(SELECT 1 FROM edges e WHERE e.project = ?1 AND e.target_id = nodes.id"
+    "   AND e.type = 'TESTS'))), properties)"
+    " WHERE project = ?1 AND label IN ('Function','Method','Class')"
+    " AND (id > ?2 OR id IN (SELECT id FROM cbm_imp_dirty_ids)"
+    "      OR name IN (SELECT name FROM cbm_imp_dirty_names))";
+
+int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *project,
+                                            int64_t new_id_floor) {
+    sqlite3 *db = store && project ? cbm_store_get_db(store) : NULL;
+    if (!db) {
+        return -1;
+    }
+    if (sqlite3_create_function(db, "cbm_imp_score", 5, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
+                                sql_importance_score, NULL, NULL) != SQLITE_OK ||
+        sqlite3_create_function(db, "cbm_imp_set", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
+                                sql_importance_set, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    if (cbm_store_begin(store) != CBM_STORE_OK) {
+        return -1;
+    }
+    bool ok = sqlite3_exec(db,
+                           "INSERT OR IGNORE INTO cbm_imp_dirty_ids SELECT target_id FROM edges"
+                           " WHERE id > (SELECT edge_floor FROM cbm_imp_floor)"
+                           " AND type IN ('CALLS','USAGE','TESTS');",
+                           NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_stmt *nm = NULL;
+    ok = ok && sqlite3_prepare_v2(db,
+                                  "INSERT OR IGNORE INTO cbm_imp_dirty_names SELECT name FROM nodes"
+                                  " WHERE project = ?1 AND id > ?2 AND name IS NOT NULL",
+                                  -1, &nm, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(nm, 1, project, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(nm, 2, new_id_floor);
+        ok = sqlite3_step(nm) == SQLITE_DONE;
+    }
+    sqlite3_finalize(nm);
+    sqlite3_stmt *st = NULL;
+    ok = ok && sqlite3_prepare_v2(db, kImportanceDeltaSQL, -1, &st, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, new_id_floor);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    int changed = ok ? sqlite3_changes(db) : 0;
+    if (!ok) {
+        cbm_log_error("importance.delta_failed", "err", sqlite3_errmsg(db));
+        cbm_store_rollback(store);
+        return -1;
+    }
+    if (cbm_store_commit(store) != CBM_STORE_OK) {
+        return -1;
+    }
+    uint64_t rows = (uint64_t)(changed > 0 ? changed : 0);
+    atomic_fetch_add_explicit(&g_importance_store_rows, rows, memory_order_relaxed);
+    cbm_log_info("pass.importance_delta", "symbols", itoa_imp(rows));
+    return 0;
+}
