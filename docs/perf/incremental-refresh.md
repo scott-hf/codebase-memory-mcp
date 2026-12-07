@@ -260,3 +260,127 @@ Risks:
 - The in-place publish duplicates the delta branch of `publish_staged_impl`'s
   metadata writes (left alone while R5 reworks it). A new generation-metadata
   write must be added to both.
+
+## Round 6c: persisted semantic corpus (implemented, flag default off)
+
+Design on branch `incr-r6c`; implementation on `incr-r6c2` (see "Round 6c
+implementation" below). Flag: `CBM_SEM_PERSIST_CORPUS=1` (read like
+`CBM_SEM_DELTA_FULL` via `cbm_safe_getenv`), default off.
+
+Findings (src/semantic/semantic.c, src/pipeline/pass_semantic_edges.c,
+src/pipeline/pipeline_delta.c):
+
+1. IDF is not the only corpus-wide dependency. `cbm_sem_corpus_finalize`
+   builds each token's `enriched_vec` by a two-pass random-reflective-indexing
+   co-occurrence (`finalize_pass1`, `finalize_pass2`, blend, normalize) over
+   every document. Every function's `ri_code` (IDF-weighted sum of enriched
+   vectors, phase 4) and therefore its LSH signature depends on the whole
+   corpus to second order. "Recompute weights lazily from stored df counts"
+   gives exact TF-IDF terms but NOT exact `ri_code`/signatures; there is no
+   cheap exact incremental update of the enrichment.
+2. The delta route's corpus is a PROXY corpus. `cbm_delta_preseed` seeds
+   old functions as id/label/name/qn/file_path proxies with no project-wide
+   edges, so their tokens are name/qn/path only (no signature, `bt`, callers).
+   A corpus persisted by a FULL run therefore never equals what the flag-off
+   delta route computes, and reusing it cannot be "identical flag on vs off"
+   (it would be closer to a full rebuild, which is a different contract).
+3. Corpus tokens/IDF are already persisted per project (`token_vectors`,
+   phase 3c) and per-function int8 RI vectors (`node_vectors`, phase 4); the
+   missing pieces for reuse are tfidf terms, `ri_code` (512 B), signature
+   (8 B) and the per-document token hash.
+
+Decision: EXACT by validation (memo), not bounded staleness.
+- Persist, from whichever run computed them (full, moderate or delta route):
+  table `semantic_corpus_memo(project, version, params_hash, docset_hash,
+  func_count)` and `semantic_func_memo(project, ord, qn, doc_hash, sig,
+  ri_code BLOB, tfidf BLOB)`. `params_hash` covers SEM_LSH_BANDS/ROWS,
+  NUM_HYPERPLANES, CBM_SEM_DIM, CBM_RSQ_DIM, threshold, max_edges, mode and a
+  memo format version. Created lazily (`CREATE TABLE IF NOT EXISTS`) in the
+  semantic pass only.
+- Delta route with the flag: phases 1a/1b/2 as today (tokenize ~37 ms is the
+  validation cost), then hash each function's ordered token list; `docset_hash`
+  = hash over (qn, doc_hash) in canonical qn order. On a match with stored
+  `docset_hash` + `params_hash`: skip phase 3 (corpus, ~87 ms), phase 4 and
+  phase 5 signatures (~104 ms); load `ri_code`/tfidf/`sig` by `ord`, rebuild
+  buckets from signatures (phase5c, sequential, cheap), then R4a's
+  `phase6a_score_closure`. Bit-identical by construction (same inputs, same
+  order). Any mismatch, missing table, version/param/mode/threshold change:
+  run the current path unchanged and rewrite the memo.
+- Why not bounded staleness: it changes edges vs flag-off with no oracle to
+  bound the error (the enrichment is second order), and the brief requires
+  flag-off identity for the exact variant. Staleness remains the only way to
+  win when tokens DO change; record it as the follow-up, with a drift metric
+  (fraction of docs changed since the last exact rebuild) before adopting it.
+- Hit rate caveat: a hit needs every document unchanged. The profiled edit
+  (append a comment to `CruiseCameraConfig.as`, refreshed repeatedly) hits
+  after the first delta run on that file. A code edit that changes a
+  function's `bt`/signature tokens, or editing a different file (its funcs
+  become full-form, the previous file's become proxies), misses and pays
+  today's cost plus the memo write. Expected win on a hit: ~190 ms of the
+  ~327 ms bucket; still above 1 s overall without R6a/R5 work.
+
+Test plan: extend `pipeline_semantic_delta_closure_matches_full_scorer` with
+a third DB that runs the edit twice with the flag on (second run must log a
+memo hit) and compares SEMANTICALLY_RELATED rows to the flag-off DB with
+`sem_same_rows`. Suites: `pipeline`, `store_pragmas`.
+
+### Round 6c implementation
+
+Code: `src/pipeline/pass_semantic_edges.c` (`sem_memo_*`, wired into the
+unbatched branch of `cbm_pipeline_pass_semantic_edges`), plus the accessor
+`cbm_pipeline_db_path()` in `pipeline.c` / `pipeline_internal.h`.
+
+Toggle: set `CBM_SEM_PERSIST_CORPUS=1` in the indexer's environment (any
+non-empty value other than `0`); unset or `0` is today's path, byte for byte.
+To drop a memo, delete `<db>.semmemo`; the next flag-on run rewrites it.
+
+Deviation from the design: the two tables live in a sidecar SQLite file
+`<db_path>.semmemo`, not in the project database. The pass has no store
+handle, and the database file is replaced after the pass on both routes (the
+full route publishes a fresh dump; the delta route clones a staging database
+before the pass and publishes it over the live file), so rows written into it
+here would not survive. The memo validates itself by content, so it needs no
+graph generation. `semantic_corpus_memo` gained `payload_hash` (XXH3 over the
+stored sig/ri_code/tfidf bytes) to reject a torn or edited row.
+
+Behaviour:
+- Saved by every flag-on, non-doc-only, unbatched run that did not hit (full,
+  moderate or delta route), after phase 5 (`5m_corpus_memo_save` profile
+  mark, `pass.semantic.corpus_memo_saved` log).
+- Loaded only on the closure-delta route (`delta_new_id_floor > 0`). Every
+  check (version, `params_hash`, `func_count`, `docset_hash`, then per row
+  `ord`, qn, `doc_hash`, blob sizes, and `payload_hash`) must pass;
+  otherwise the run logs `pass.semantic.corpus_reuse hit=0 reason=<why>`,
+  computes as today, and rewrites the memo.
+- On a hit (`pass.semantic.corpus_reuse hit=1 reason=match`): phases 3
+  (corpus), 4 (TF-IDF/RI) and 5a/5b (hyperplanes, signatures) are skipped;
+  buckets are rebuilt from the loaded signatures (`phase5c`), then R4a's
+  closure scorer runs unchanged. The corpus stays NULL, which also skips the
+  3c token-vector and phase-4 node-vector export and phase 6c: the delta
+  publish reads none of them (`cbm_delta_patch` writes no vectors; doc
+  candidates stay in place), so output is identical to flag off.
+- `params_hash` also folds probes of the pretrained random-index table and the
+  RSQ rotation (`cbm_sem_random_index`/`cbm_rsq_encode` of a fixed token), so
+  a binary with different fixed tables does not reuse another binary's memo.
+  An algorithm change that keeps those probes equal (for example a new
+  enrichment formula) must bump `SEM_MEMO_VERSION`.
+
+Test: `pipeline_semantic_delta_closure_matches_full_scorer` gains a third DB
+(full index, warm-up edit that misses and saves, then the shared edit) that
+must take the closure route, log `hit=1`, and publish the same
+SEMANTICALLY_RELATED rows as the flag-off DB.
+
+Buckets (CruiseCameraConfig.as comment edit, refreshed repeatedly; the
+"before" figures are the Round 6 profile above):
+
+| bucket                         | flag off (before) | flag on, hit (after) |
+|--------------------------------|-------------------|----------------------|
+| 2 tokenize                     | ~37 ms            | pending measurement  |
+| 2m memo load (new)             | -                 | pending measurement  |
+| 3 corpus                       | ~87 ms            | skipped              |
+| 4 TF-IDF/RI vectors            | in ~104 ms (4+5)  | skipped              |
+| 5 LSH (5a/5b; 5c on hit)       | in ~104 ms (4+5)  | pending measurement  |
+| semantic pass total            | ~327 ms           | pending measurement  |
+
+The "after" column needs the prod build and the profile run (each over the
+3-minute worker cap); the primary fills it in.
