@@ -196,3 +196,67 @@ to end. Repeat on a quiet machine before quoting a wall number.
 Left in publish `open`: ~110-190 ms of reopen + PASSIVE checkpoint of the
 10.6 MB WAL plus its fsync. Reusing the staging connection only moves that
 checkpoint into the seal; removing it needs the in-place delta (item 4).
+
+## Round 6a: in-place delta (`CBM_INCR_INPLACE=1`, branch `incr-r6a`)
+
+Toggle: set `CBM_INCR_INPLACE=1` in the environment of the process that runs
+the pipeline. For a daemon, export it before `daemon start` so the worker
+inherits it (`docs/perf/incremental-profile.sh` passes it through when
+exported). Unset or `0` means off, and the route is byte-identical to round 4.
+It is read with `cbm_safe_getenv`, the same way as `CBM_SEM_DELTA_FULL`. It is
+not a config key, because the config store lives only in the CLI process.
+
+What it does: the closure-repair route opens the live DB
+(`cbm_store_open_path_inplace`) and takes `BEGIN IMMEDIATE`. It then runs the
+same purge, patch, complexity, importance, surfaces and metadata writes inside
+that one transaction, finishing with `cbm_pipeline_publish_inplace`, which runs
+the integrity check and then `COMMIT`. While the outer transaction is open,
+the store rewrites every inner `BEGIN`/`COMMIT`/`ROLLBACK` to
+`SAVEPOINT`/`RELEASE`/`ROLLBACK TO cbm_inner`, so the existing helpers nest
+unchanged. Clone, staging open, staging close, the publish `writes`
+checkpoint, seal and rename are all gone. Log line: `delta.inplace` with
+phase `begin`, `declined` (reason) or `commit` (rc, ms).
+
+Journal mode: the live DB stays in rollback-journal (DELETE) mode, not WAL.
+Switching a sealed DB to WAL fsyncs the header (200-650 ms on NTFS). The query
+side's graph_mem cache also only applies to a sealed rollback-journal DB. A
+rollback journal still gives one atomic commit, and an interrupted commit
+leaves a hot `-journal` that SQLite rolls back on the next open. That file is
+the crash marker. `synchronous=FULL`, `busy_timeout` 10 s.
+
+Fallback:
+- Before any write: open failed, lock busy, more than 32 purge files
+  (`CBM_INCR_INPLACE_MAX_FILES`), or more than 5000 nodes on the purge paths
+  (`CBM_INCR_INPLACE_MAX_NODES`). Any of these logs `declined` and continues
+  on the staged clone.
+- After writes have started: any failure rolls the transaction back and returns
+  the same result the staged route returns (FORCE_FULL_REINDEX, or
+  PERSIST_FAILED from publish). Retrying the staged route at this point is not
+  safe, because pipeline state (doc-link rows, unresolved calls) has already
+  been consumed. The live file is unchanged either way.
+
+Expected bucket change versus round 4 (run 4, `fast`). Not yet measured;
+replace with the profile run:
+
+| Bucket | R4 ms | R6a expected |
+|---|---|---|
+| clone + staging open | ~51 | ~5 (open + BEGIN IMMEDIATE) |
+| staging close | 5 | 0 |
+| publish `writes` (WAL copy into live) | 370-414 | 0 |
+| seal + rename | 29-53 + ~11 | 0 |
+| COMMIT (journal fsync of touched pages) | - | to measure |
+
+Test: `pipeline_incremental_inplace_matches_staged` (suite pipeline). It runs
+the same edit with the flag off and on, requires CLOSURE_REPAIR on both and
+the in-place route on the second, and compares every node (label, qn, file,
+lines, properties) and every edge (type, source qn, target qn, properties). It
+also checks that the live file is still `journal_mode=delete` with no
+`-journal` left behind.
+
+Risks:
+- A reader holding a long read transaction blocks COMMIT (it needs EXCLUSIVE)
+  for up to the 10 s busy_timeout. After that the delta rolls back into a full
+  rebuild. MCP read batches are capped at 100 ms, so this should be rare.
+- The in-place publish duplicates the delta branch of `publish_staged_impl`'s
+  metadata writes (left alone while R5 reworks it). A new generation-metadata
+  write must be added to both.

@@ -419,6 +419,23 @@ cbm_store_t *cbm_store_open_path_existing(const char *db_path);
  * them exactly as the ordinary open does. Logs per-phase timings. */
 cbm_store_t *cbm_store_open_path_sealed_clone(const char *db_path);
 
+/* R6a in-place delta (CBM_INCR_INPLACE): open the LIVE sealed generation
+ * read-write WITHOUT switching it to WAL. A sealed generation is in rollback
+ * journal (DELETE) mode; it stays so: one BEGIN IMMEDIATE .. COMMIT is atomic
+ * through the rollback journal, whose presence after a crash (a "hot journal")
+ * is the in-progress marker SQLite rolls back on the next open. synchronous is
+ * FULL. Returns NULL (caller falls back to the staged route) when the file is
+ * missing, is not in DELETE mode, or lacks any expected table/index. */
+cbm_store_t *cbm_store_open_path_inplace(const char *db_path);
+
+/* Outer transaction for an in-place delta. While open, every BEGIN/COMMIT/
+ * ROLLBACK a store or pipeline helper issues through the store (exec_sql,
+ * cbm_store_begin/commit/rollback) becomes a nested SAVEPOINT, so the whole
+ * delta commits or rolls back as ONE transaction. */
+int cbm_store_inplace_begin(cbm_store_t *s);
+int cbm_store_inplace_commit(cbm_store_t *s);
+int cbm_store_inplace_rollback(cbm_store_t *s);
+
 /* Open an existing file-backed database for querying only. Opened READ-ONLY
  * (no SQLITE_OPEN_CREATE, no write pragmas) so queries never mutate the DB and
  * work on a read-only file / filesystem. Returns NULL if the file does not

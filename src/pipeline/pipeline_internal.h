@@ -1993,6 +1993,16 @@ int cbm_pipeline_finalize_staged_generation(char *stage_path, const char *final_
  * wrote row-level FTS inserts). generation->gbuf is not read here. */
 int cbm_pipeline_publish_staged(char *stage_path, const cbm_pipeline_generation_t *generation,
                                 bool fts_wholesale, bool destination_known_healthy);
+/* R6a (CBM_INCR_INPLACE): the same generation metadata writes as
+ * cbm_pipeline_publish_staged (delta flavour: surfaces and doc candidates in
+ * place, no wholesale FTS) plus generation advance and integrity check,
+ * applied on the LIVE store whose cbm_store_inplace_begin transaction is
+ * open, then COMMIT. No seal, no rename. On any failure the transaction is
+ * rolled back (the live generation is untouched) and PERSIST_FAILED returned.
+ * Does not close the store. */
+int cbm_pipeline_publish_inplace(cbm_store_t *store, const cbm_pipeline_generation_t *generation);
+/* True when CBM_INCR_INPLACE is set to a non-empty value other than "0". */
+bool cbm_pipeline_incr_inplace_enabled(void);
 
 /* mkstemp-minted staging sibling of final_path (exported for the delta
  * executor; the dump path uses it internally). malloc'd, caller frees. */
@@ -2286,6 +2296,9 @@ void cbm_pipeline_incremental_test_before_final_manifest_once(cbm_pipeline_test_
 void cbm_pipeline_incremental_test_after_stage_created_once(cbm_pipeline_test_hook_fn hook,
                                                             void *userdata);
 cbm_incremental_route_t cbm_pipeline_incremental_test_last_route(void);
+/* R6a: whether the last closure repair committed in place on the live DB
+ * (CBM_INCR_INPLACE) rather than through the staged clone. */
+bool cbm_pipeline_incremental_test_last_inplace(void);
 void cbm_pipeline_incremental_test_reset_faults(void);
 /* The last closure plan: an accepted plan's re-parse set size, surface-changed
  * files and dependents (decline NULL), or a declined plan's reason (counters

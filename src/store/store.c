@@ -134,9 +134,10 @@ static int bind_text(sqlite3_stmt *s, int col, const char *v) {
 
 struct cbm_store {
     sqlite3 *db;
-    const void *progress_owner; /* exclusive native progress guard token */
-    const char *db_path;        /* heap-allocated, or NULL for :memory: */
+    const void *progress_owner;  /* exclusive native progress guard token */
+    const char *db_path;         /* heap-allocated, or NULL for :memory: */
     bool defer_close_checkpoint; /* r4b: private stage, the seal checkpoints */
+    bool outer_txn;              /* r6a: in-place delta txn open; inner txns become savepoints */
     char errbuf[CBM_SZ_512];
     bool read_batch;                /* a read batch's transaction is open */
     uint64_t read_batch_started_ms; /* when it was last (re)begun */
@@ -212,9 +213,29 @@ static void store_set_error_sqlite_on(cbm_store_t *s, sqlite3 *db, const char *p
     snprintf(s->errbuf, sizeof(s->errbuf), "%s: %s", prefix, sqlite3_errmsg(db));
 }
 
+/* r6a: inside an in-place delta's outer transaction a helper's own
+ * BEGIN/COMMIT/ROLLBACK must nest, not fail ("cannot start a transaction
+ * within a transaction") or end the outer one early. */
+static const char *outer_txn_rewrite(const char *sql) {
+    if (strcmp(sql, "BEGIN;") == 0 || strcmp(sql, "BEGIN IMMEDIATE;") == 0 ||
+        strcmp(sql, "BEGIN DEFERRED;") == 0) {
+        return "SAVEPOINT cbm_inner;";
+    }
+    if (strcmp(sql, "COMMIT;") == 0) {
+        return "RELEASE cbm_inner;";
+    }
+    if (strcmp(sql, "ROLLBACK;") == 0) {
+        return "ROLLBACK TO cbm_inner; RELEASE cbm_inner;";
+    }
+    return sql;
+}
+
 static int exec_sql(cbm_store_t *s, const char *sql) {
     if (!s || !s->db) {
         return CBM_STORE_ERR;
+    }
+    if (s->outer_txn) {
+        sql = outer_txn_rewrite(sql);
     }
     char *err = NULL;
     int rc = sqlite3_exec(s->db, sql, NULL, NULL, &err);
@@ -1079,8 +1100,48 @@ static bool store_schema_fully_present(cbm_store_t *s) {
     return ok && cbm_store_edges_schema_current(s);
 }
 
+/* r6a: pragmas of an in-place delta connection on the LIVE sealed generation.
+ * No journal_mode write (the sealed file stays in rollback-journal mode: a
+ * DELETE->WAL header switch fsyncs for 200-650 ms on NTFS and makes the file
+ * ineligible for the query-side graph_mem cache), synchronous FULL because
+ * this IS the published file. Fails unless the file is in DELETE mode. */
+static int configure_inplace_pragmas(cbm_store_t *s) {
+    if (exec_sql(s, "PRAGMA foreign_keys = ON;") != CBM_STORE_OK ||
+        exec_sql(s, "PRAGMA temp_store = MEMORY;") != CBM_STORE_OK ||
+        exec_sql(s, "PRAGMA busy_timeout = 10000;") != CBM_STORE_OK ||
+        exec_sql(s, "PRAGMA synchronous = FULL;") != CBM_STORE_OK ||
+        exec_sql(s, ST_WRITE_CACHE_SQL) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, "PRAGMA journal_mode;", CBM_NOT_FOUND, &stmt, NULL) !=
+        SQLITE_OK) {
+        return CBM_STORE_ERR;
+    }
+    const char *mode =
+        sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+    bool is_delete = mode && sqlite3_stricmp(mode, "delete") == 0;
+    sqlite3_finalize(stmt);
+    if (!is_delete) {
+        store_set_error(s, "inplace: live generation is not in rollback-journal mode");
+        return CBM_STORE_ERR;
+    }
+    char mmap_sql[ST_BUF_64];
+    snprintf(mmap_sql, sizeof(mmap_sql), "PRAGMA mmap_size = %lld;",
+             (long long)cbm_store_resolve_mmap_size());
+    return exec_sql(s, mmap_sql);
+}
+
+static cbm_store_t *store_open_internal_ex(const char *path, bool in_memory, bool create,
+                                           bool reuse_schema, bool inplace);
+
 static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool create,
                                         bool reuse_schema) {
+    return store_open_internal_ex(path, in_memory, create, reuse_schema, false);
+}
+
+static cbm_store_t *store_open_internal_ex(const char *path, bool in_memory, bool create,
+                                           bool reuse_schema, bool inplace) {
     cbm_store_t *s = calloc(CBM_ALLOC_ONE, sizeof(cbm_store_t));
     if (!s) {
         return NULL;
@@ -1130,11 +1191,15 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
 
     struct timespec st0;
     cbm_clock_gettime(CLOCK_MONOTONIC, &st0);
-    bool pragmas_ok = configure_pragmas_ex(s, in_memory, false, reuse_schema) == CBM_STORE_OK;
+    bool pragmas_ok =
+        (inplace ? configure_inplace_pragmas(s)
+                 : configure_pragmas_ex(s, in_memory, false, reuse_schema)) == CBM_STORE_OK;
     struct timespec st1;
     cbm_clock_gettime(CLOCK_MONOTONIC, &st1);
     bool schema_reused = pragmas_ok && reuse_schema && store_schema_fully_present(s);
-    bool schema_ok = pragmas_ok && (schema_reused || (init_schema(s) == CBM_STORE_OK &&
+    /* In place, the live schema is never migrated: anything missing means
+     * the staged route (which may run init_schema on its private clone). */
+    bool schema_ok = pragmas_ok && (schema_reused || (!inplace && init_schema(s) == CBM_STORE_OK &&
                                                       create_user_indexes(s) == CBM_STORE_OK));
     if (reuse_schema) {
         struct timespec st2;
@@ -1199,6 +1264,51 @@ cbm_store_t *cbm_store_open_path_sealed_clone(const char *db_path) {
         return NULL;
     }
     return store_open_internal(db_path, false, false, true);
+}
+
+cbm_store_t *cbm_store_open_path_inplace(const char *db_path) {
+    if (!db_path) {
+        return NULL;
+    }
+    return store_open_internal_ex(db_path, false, false, true, true);
+}
+
+int cbm_store_inplace_begin(cbm_store_t *s) {
+    if (!s || !s->db || s->outer_txn || !sqlite3_get_autocommit(s->db)) {
+        return CBM_STORE_ERR;
+    }
+    if (exec_sql(s, "BEGIN IMMEDIATE;") != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    s->outer_txn = true;
+    return CBM_STORE_OK;
+}
+
+int cbm_store_inplace_commit(cbm_store_t *s) {
+    if (!s || !s->db || !s->outer_txn) {
+        return CBM_STORE_ERR;
+    }
+    s->outer_txn = false;
+    if (exec_sql(s, "COMMIT;") != CBM_STORE_OK) {
+        /* A failed COMMIT (e.g. SQLITE_BUSY past busy_timeout) leaves the
+         * transaction open: roll it back so the live file stays as it was. */
+        if (!sqlite3_get_autocommit(s->db)) {
+            (void)sqlite3_exec(s->db, "ROLLBACK;", NULL, NULL, NULL);
+        }
+        return CBM_STORE_ERR;
+    }
+    return CBM_STORE_OK;
+}
+
+int cbm_store_inplace_rollback(cbm_store_t *s) {
+    if (!s || !s->db) {
+        return CBM_STORE_ERR;
+    }
+    s->outer_txn = false;
+    if (sqlite3_get_autocommit(s->db)) {
+        return CBM_STORE_OK; /* SQLite already rolled back (e.g. on I/O error) */
+    }
+    return exec_sql(s, "ROLLBACK;");
 }
 
 const char *cbm_store_db_path(const cbm_store_t *s) {
