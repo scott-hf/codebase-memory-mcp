@@ -2581,6 +2581,28 @@ static bool sidecar_absent_or_empty(const char *path, const char *suffix) {
     return st.st_size == 0;
 }
 
+/* Cheap validity probe for a freshly copied stage: opens it read-only and
+ * reads page 1 via sqlite_master (header magic + schema root). Not an
+ * integrity check; a full pass over a large graph would erase the copy's gain. */
+static bool staged_copy_readable(const char *path) {
+    char api[4096];
+    if (!cbm_path_for_file_api(path, api, sizeof(api))) {
+        return false;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(api, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master;", -1, &stmt, NULL) ==
+                  SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok;
+}
+
 int cbm_store_copy_sealed_path(const char *source_path, const char *staging_path) {
     if (!source_path || !staging_path) {
         return CBM_STORE_ERR;
@@ -2591,7 +2613,13 @@ int cbm_store_copy_sealed_path(const char *source_path, const char *staging_path
             return CBM_STORE_ERR;
         }
         if (cbm_clone_or_copy_file(source_path, staging_path) == 0) {
-            return CBM_STORE_OK;
+            if (staged_copy_readable(staging_path)) {
+                return CBM_STORE_OK;
+            }
+            /* A byte copy of a corrupt main is not a generation: drop it and
+             * let the logical backup fail (or succeed) exactly as before. */
+            (void)cbm_remove_db_sidecars(staging_path);
+            (void)cbm_unlink(staging_path);
         }
     }
     return cbm_store_backup_path(source_path, staging_path);
