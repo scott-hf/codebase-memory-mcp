@@ -405,6 +405,12 @@ cbm_store_t *cbm_store_open_path(const char *db_path);
  * a ghost database. Returns NULL when the file does not exist. */
 cbm_store_t *cbm_store_open_path_existing(const char *db_path);
 
+/* Like cbm_store_open_path_existing, for a writable clone of a sealed
+ * generation: when every expected table/index and the schema-compat columns are
+ * already present it skips init_schema/create_user_indexes; otherwise it runs
+ * them exactly as the ordinary open does. Logs per-phase timings. */
+cbm_store_t *cbm_store_open_path_sealed_clone(const char *db_path);
+
 /* Open an existing file-backed database for querying only. Opened READ-ONLY
  * (no SQLITE_OPEN_CREATE, no write pragmas) so queries never mutate the DB and
  * work on a read-only file / filesystem. Returns NULL if the file does not

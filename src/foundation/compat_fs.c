@@ -1556,6 +1556,23 @@ int cbm_clone_or_copy_file(const char *src, const char *dst) {
             (void)close(in_fd);
         }
     }
+#elif defined(_WIN32)
+    /* CopyFileW copies in the kernel with large I/O (and block-clones on
+     * ReFS / Dev Drive), well ahead of the 64 KiB fread/fwrite loop. Any
+     * failure falls through to the portable stream copy below. */
+    wchar_t *wsrc = cbm_path_to_wide(src);
+    wchar_t *wdst = cbm_path_to_wide(dst);
+    if (wsrc && wdst) {
+        BOOL copied = CopyFileW(wsrc, wdst, FALSE);
+        free(wsrc);
+        free(wdst);
+        if (copied) {
+            return 0;
+        }
+    } else {
+        free(wsrc);
+        free(wdst);
+    }
 #endif
     return stream_copy_file(src, dst);
 }

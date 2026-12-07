@@ -1036,7 +1036,35 @@ static int store_authorizer(void *user_data, int action, const char *p3, const c
     }
 }
 
-static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool create) {
+/* True when every table and index init_schema/create_user_indexes would create
+ * already exists AND the schema-compat checks they run would pass. A cloned
+ * sealed generation written by this build satisfies it, so the ~25 CREATE ... IF
+ * NOT EXISTS statements (each re-parsed and schema-checked) can be skipped. Any
+ * doubt (older generation, no FTS5, missing column) returns false and the caller
+ * runs the full init, so nothing is weakened. Read-only. */
+static bool store_schema_fully_present(cbm_store_t *s) {
+    static const char SQL[] =
+        "SELECT count(*) FROM sqlite_master WHERE name IN ("
+        "'projects','file_hashes','nodes','edges','project_summaries','lsp_surface',"
+        "'index_coverage','index_unresolved_candidates','observed_calls','observed_paths',"
+        "'index_coverage_meta','index_checkout','nodes_fts',"
+        "'idx_index_coverage_project_kind','idx_nodes_label','idx_nodes_name','idx_nodes_file',"
+        "'idx_edges_source','idx_edges_target','idx_edges_type','idx_edges_target_type',"
+        "'idx_edges_source_type','idx_edges_url_path')"
+        " AND (SELECT count(*) FROM pragma_table_info('index_coverage_meta')"
+        "      WHERE name='unresolved_calls_complete') = 1";
+    enum { EXPECTED_OBJECTS = 23 };
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, SQL, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == EXPECTED_OBJECTS;
+    sqlite3_finalize(stmt);
+    return ok && cbm_store_edges_schema_current(s);
+}
+
+static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool create,
+                                        bool reuse_schema) {
     cbm_store_t *s = calloc(CBM_ALLOC_ONE, sizeof(cbm_store_t));
     if (!s) {
         return NULL;
@@ -1084,8 +1112,27 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
     sqlite3_create_function(s->db, "cbm_camel_split", SKIP_ONE, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_camel_split, NULL, NULL);
 
-    if (configure_pragmas(s, in_memory, false) != CBM_STORE_OK || init_schema(s) != CBM_STORE_OK ||
-        create_user_indexes(s) != CBM_STORE_OK) {
+    struct timespec st0;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &st0);
+    bool pragmas_ok = configure_pragmas(s, in_memory, false) == CBM_STORE_OK;
+    struct timespec st1;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &st1);
+    bool schema_reused = pragmas_ok && reuse_schema && store_schema_fully_present(s);
+    bool schema_ok = pragmas_ok && (schema_reused || (init_schema(s) == CBM_STORE_OK &&
+                                                      create_user_indexes(s) == CBM_STORE_OK));
+    if (reuse_schema) {
+        struct timespec st2;
+        cbm_clock_gettime(CLOCK_MONOTONIC, &st2);
+        char b1[ST_BUF_64];
+        char b2[ST_BUF_64];
+        snprintf(b1, sizeof(b1), "%lld",
+                 (long long)((st1.tv_sec - st0.tv_sec) * 1000 + (st1.tv_nsec - st0.tv_nsec) / 1000000));
+        snprintf(b2, sizeof(b2), "%lld",
+                 (long long)((st2.tv_sec - st1.tv_sec) * 1000 + (st2.tv_nsec - st1.tv_nsec) / 1000000));
+        cbm_log_info("store.staging_open_phases", "pragmas_ms", b1, "schema_ms", b2, "reused",
+                     schema_reused ? "1" : "0");
+    }
+    if (!schema_ok) {
         sqlite3_close(s->db);
         safe_str_free(&s->db_path);
         free(s);
@@ -1114,21 +1161,28 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
  * Must run before SQLite initialises, so it is done once on the first open. */
 
 cbm_store_t *cbm_store_open_memory(void) {
-    return store_open_internal(":memory:", true, true);
+    return store_open_internal(":memory:", true, true, false);
 }
 
 cbm_store_t *cbm_store_open_path(const char *db_path) {
     if (!db_path) {
         return NULL;
     }
-    return store_open_internal(db_path, false, true);
+    return store_open_internal(db_path, false, true, false);
 }
 
 cbm_store_t *cbm_store_open_path_existing(const char *db_path) {
     if (!db_path) {
         return NULL;
     }
-    return store_open_internal(db_path, false, false);
+    return store_open_internal(db_path, false, false, false);
+}
+
+cbm_store_t *cbm_store_open_path_sealed_clone(const char *db_path) {
+    if (!db_path) {
+        return NULL;
+    }
+    return store_open_internal(db_path, false, false, true);
 }
 
 const char *cbm_store_db_path(const cbm_store_t *s) {
@@ -1513,7 +1567,7 @@ cbm_store_t *cbm_store_open(const char *project) {
     }
     char path[CBM_SZ_1K];
     snprintf(path, sizeof(path), "%s/%s.db", cdir, project);
-    return store_open_internal(path, false, true);
+    return store_open_internal(path, false, true, false);
 }
 
 static void finalize_stmt(sqlite3_stmt **s) {

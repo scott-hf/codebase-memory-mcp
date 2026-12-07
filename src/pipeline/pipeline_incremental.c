@@ -4194,7 +4194,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     cbm_log_info("delta.clone", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    staging = cbm_store_open_path(stage);
+    staging = cbm_store_open_path_sealed_clone(stage);
     if (!staging) {
         goto out;
     }
