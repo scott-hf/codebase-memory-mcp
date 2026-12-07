@@ -74,6 +74,12 @@ cbm_incremental_route_t cbm_pipeline_incremental_test_last_route(void) {
     return (cbm_incremental_route_t)atomic_load(&g_incr_test_last_route);
 }
 
+static atomic_bool g_incr_test_last_inplace = false;
+
+bool cbm_pipeline_incremental_test_last_inplace(void) {
+    return atomic_load(&g_incr_test_last_inplace);
+}
+
 /* The last closure plan's counters (an accepted plan) or decline reason. */
 static atomic_int g_incr_test_plan_files = -1;
 static atomic_int g_incr_test_plan_surface_changed = -1;
@@ -100,6 +106,7 @@ void cbm_pipeline_incremental_test_reset_faults(void) {
     atomic_store(&g_incr_test_fail_result_cache_alloc, false);
     atomic_store(&g_incr_test_force_legacy_partial, false);
     atomic_store(&g_incr_test_last_route, CBM_INCREMENTAL_ROUTE_NONE);
+    atomic_store(&g_incr_test_last_inplace, false);
     incr_test_note_plan(-1, -1, -1, NULL);
     cbm_pipeline_persist_test_reset_faults();
 }
@@ -4200,6 +4207,71 @@ static bool incremental_capture_complete(bool rows_available, bool run_complete,
     return rows_available && run_complete && retained_complete;
 }
 
+/* R6a in-place bounds. One transaction on the live file holds the write lock
+ * and grows the rollback journal with every page the patch touches; past
+ * these sizes the staged clone (lock-free for readers until the rename) is
+ * the better trade. */
+enum {
+    CBM_INCR_INPLACE_MAX_FILES = 32,
+    CBM_INCR_INPLACE_MAX_NODES = 5000,
+};
+
+/* Nodes the purge would delete (the closure + deleted files), or -1. */
+static int incr_inplace_purge_nodes(cbm_store_t *store, const char *project,
+                                    const cbm_file_info_t *changed, int ci, char **deleted,
+                                    int deleted_count) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT count(*) FROM nodes WHERE project = ?1"
+                                  " AND file_path = ?2",
+                                  CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    int total = 0;
+    for (int i = 0; i < ci + deleted_count; i++) {
+        const char *path = i < ci ? changed[i].rel_path : deleted[i - ci];
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, path, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            total = CBM_NOT_FOUND;
+            break;
+        }
+        total += sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return total;
+}
+
+/* Open the live DB for an in-place delta and take its write lock. On
+ * success *out holds the store inside an open outer transaction and NULL is
+ * returned; otherwise *out is NULL and the decline reason is returned. */
+static const char *incr_inplace_open(const char *db_path, const char *project,
+                                     const cbm_file_info_t *changed, int ci, char **deleted,
+                                     int deleted_count, cbm_store_t **out) {
+    *out = NULL;
+    if (ci + deleted_count > CBM_INCR_INPLACE_MAX_FILES) {
+        return "too_many_files";
+    }
+    cbm_store_t *store = cbm_store_open_path_inplace(db_path);
+    if (!store) {
+        return "open_failed";
+    }
+    if (cbm_store_inplace_begin(store) != CBM_STORE_OK) {
+        cbm_store_close(store);
+        return "lock_busy";
+    }
+    int nodes = incr_inplace_purge_nodes(store, project, changed, ci, deleted, deleted_count);
+    if (nodes < 0 || nodes > CBM_INCR_INPLACE_MAX_NODES) {
+        (void)cbm_store_inplace_rollback(store);
+        cbm_store_close(store);
+        return nodes < 0 ? "count_failed" : "too_many_nodes";
+    }
+    *out = store;
+    return NULL;
+}
+
 /* ── Delta-repair orchestration (closure route) ──────────────────
  *
  * The closure route's executor: clone the live generation, repair the
@@ -4258,17 +4330,39 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     const char **decl_files = NULL;
     int decl_count = 0;
 
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_stage_clone(db_path, &stage) != 0) {
-        goto out;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    atomic_store(&g_incr_test_last_inplace, false);
+#endif
+    /* R6a: with CBM_INCR_INPLACE set, a small delta patches the live DB in
+     * one BEGIN IMMEDIATE..COMMIT instead of clone + publish + rename. Any
+     * refusal here (open, lock, size) happens before a single write and
+     * simply continues on the staged clone below. */
+    bool inplace = false;
+    if (cbm_pipeline_incr_inplace_enabled()) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        const char *why = incr_inplace_open(db_path, project, changed_files, ci, deleted,
+                                            deleted_count, &staging);
+        if (staging) {
+            inplace = true;
+            cbm_log_info("delta.inplace", "phase", "begin", "elapsed_ms",
+                         itoa_buf((int)elapsed_ms(t)));
+        } else {
+            cbm_log_info("delta.inplace", "phase", "declined", "reason", why);
+        }
     }
-    cbm_log_info("delta.clone", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    staging = cbm_store_open_path_sealed_clone(stage);
-    if (!staging) {
-        goto out;
+    if (!inplace) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        if (cbm_delta_stage_clone(db_path, &stage) != 0) {
+            goto out;
+        }
+        cbm_log_info("delta.clone", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        staging = cbm_store_open_path_sealed_clone(stage);
+        if (!staging) {
+            goto out;
+        }
+        cbm_log_info("delta.staging_open", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     }
-    cbm_log_info("delta.staging_open", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     /* before the purge drops any of their edges */
     decl_count = cbm_delta_build_decl_files(staging, project, &decl_arena, &decl_files);
     decl_count = decl_count > 0 ? decl_count : 0;
@@ -4765,6 +4859,19 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        if (inplace) {
+            /* Metadata writes + generation stamp + integrity, then COMMIT on
+             * the live file; any failure rolls the whole delta back. */
+            result = cbm_pipeline_publish_inplace(staging, &generation);
+            cbm_store_close(staging);
+            staging = NULL;
+            cbm_log_info("delta.inplace", "phase", "commit", "rc", itoa_buf(result), "elapsed_ms",
+                         itoa_buf((int)elapsed_ms(t)));
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+            atomic_store(&g_incr_test_last_inplace, result == 0);
+#endif
+            goto done;
+        }
         /* r4b: the stage is private; publish reopens it (WAL recovery) and the
          * seal's TRUNCATE checkpoint under synchronous=FULL makes it durable.
          * A close checkpoint here copied the same WAL pages a second time.
@@ -4778,10 +4885,16 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cbm_log_info("delta.publish_total", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
         stage = NULL; /* publish_staged owns and frees it on every path */
     }
+done:
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
     if (staging) {
+        if (inplace) {
+            /* Every early exit of the in-place route lands here with the
+             * outer transaction open: undo the partial patch. */
+            (void)cbm_store_inplace_rollback(staging);
+        }
         cbm_store_close(staging);
     }
     if (stage) {

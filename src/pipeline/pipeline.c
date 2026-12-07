@@ -4038,6 +4038,88 @@ int cbm_pipeline_publish_staged(char *path, const cbm_pipeline_generation_t *gen
     return publish_staged_impl(path, generation, fts_wholesale, healthy, NULL);
 }
 
+bool cbm_pipeline_incr_inplace_enabled(void) {
+    char buf[CBM_SZ_64];
+    const char *v = cbm_safe_getenv("CBM_INCR_INPLACE", buf, sizeof(buf), NULL);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+/* R6a: the delta flavour of publish_staged_impl's metadata writes, on the
+ * live store inside its open in-place transaction. Kept separate from
+ * publish_staged_impl on purpose (that block is being reworked by R5); a
+ * change to the generation's metadata set must be made in both. */
+int cbm_pipeline_publish_inplace(cbm_store_t *store, const cbm_pipeline_generation_t *generation) {
+    if (!store || !generation || !generation->project || generation->manifest_count < 0 ||
+        (generation->manifest_count > 0 && !generation->manifest) ||
+        generation->coverage_count < 0 ||
+        (generation->coverage_count > 0 && !generation->coverage) ||
+        !generation->surfaces_in_place) {
+        (void)cbm_store_inplace_rollback(store);
+        return CBM_PIPELINE_PERSIST_FAILED;
+    }
+    struct timespec t_pub;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
+    bool ok = cbm_store_delete_file_hashes(store, generation->project) == CBM_STORE_OK &&
+              cbm_store_upsert_file_hash_batch(store, generation->manifest,
+                                               generation->manifest_count) == CBM_STORE_OK;
+    if (ok && !generation->doc_candidates_in_place) {
+        ok =
+            cbm_store_doc_candidates_replace(store, generation->project, generation->doc_candidates,
+                                             generation->doc_candidate_count) == CBM_STORE_OK;
+    }
+    if (ok) {
+        ok = cbm_store_set_format_version(store, CBM_INDEX_FORMAT_VERSION) == CBM_STORE_OK;
+    }
+    if (ok) {
+        cbm_project_t project_info = {0};
+        bool have_project_info =
+            cbm_store_get_project(store, generation->project, &project_info) == CBM_STORE_OK;
+        cbm_coverage_meta_t meta = generation->coverage_meta;
+        meta.generation = have_project_info ? project_info.indexed_at : NULL;
+        meta.coverage_version = CBM_SEMANTIC_INDEX_VERSION;
+        meta.hash_records_complete = true;
+        ok = have_project_info &&
+             cbm_store_coverage_replace_ex(store, generation->project, generation->coverage,
+                                           generation->coverage_count, &meta) == CBM_STORE_OK;
+        if (have_project_info) {
+            cbm_project_free_fields(&project_info);
+        }
+    }
+    if (ok) {
+        ok = publish_doc_links(store, generation) == CBM_STORE_OK;
+    }
+    /* Same stamp as the staged tail: uid kept, mutation counter advanced, so
+     * a query cache keyed by generation sees the change. */
+    if (ok) {
+        ok = cbm_store_generation_advance(store) == CBM_STORE_OK;
+    }
+    if (ok && generation->cancelled && atomic_load(generation->cancelled)) {
+        (void)cbm_store_inplace_rollback(store);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    cbm_log_info("publish.timing", "block", "inplace_writes", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t_pub)));
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
+    if (ok && !cbm_store_check_integrity(store)) {
+        ok = false;
+    }
+    cbm_log_info("publish.timing", "block", "inplace_integrity", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t_pub)));
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
+    if (!ok) {
+        cbm_log_error("delta.inplace_publish_failed", "reason", cbm_store_error(store));
+        (void)cbm_store_inplace_rollback(store);
+        return CBM_PIPELINE_PERSIST_FAILED;
+    }
+    if (cbm_store_inplace_commit(store) != CBM_STORE_OK) {
+        cbm_log_error("delta.inplace_commit_failed", "reason", cbm_store_error(store));
+        return CBM_PIPELINE_PERSIST_FAILED;
+    }
+    cbm_log_info("publish.timing", "block", "inplace_commit", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t_pub)));
+    return 0;
+}
+
 char *cbm_pipeline_create_staging_path(const char *final_path) {
     return create_staging_path(final_path);
 }

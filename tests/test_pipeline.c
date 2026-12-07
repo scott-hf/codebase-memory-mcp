@@ -36955,6 +36955,111 @@ TEST(pipeline_semantic_delta_closure_matches_full_scorer) {
     PASS();
 }
 
+/* R6a: CBM_INCR_INPLACE=1 patches the live DB in one transaction instead of
+ * clone + publish + rename. The same edit must publish the same graph either
+ * way, and the live file must stay a sealed rollback-journal DB (no WAL, no
+ * hot journal left behind). */
+static void inplace_index_and_edit(const char *tmp, const char *db, bool inplace,
+                                   cbm_incremental_route_t *route, bool *ran_inplace) {
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (!p) {
+        return;
+    }
+    (void)cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/User_config.go", tmp);
+    FILE *f = cbm_fopen(path, "a");
+    if (f) {
+        fputs("\n// edited in place\nfunc UserInplaceAdded(n int) int {\n"
+              "\treturn n + 1\n}\n",
+              f);
+        fclose(f);
+    }
+    if (inplace) {
+        cbm_setenv("CBM_INCR_INPLACE", "1", 1);
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (p) {
+        (void)cbm_pipeline_run(p);
+        *route = cbm_pipeline_incremental_test_last_route();
+        *ran_inplace = cbm_pipeline_incremental_test_last_inplace();
+        cbm_pipeline_free(p);
+    }
+    cbm_unsetenv("CBM_INCR_INPLACE");
+    write_sem_family(tmp, "User_config.go", "User"); /* pre-edit bytes */
+}
+
+TEST(pipeline_incremental_inplace_matches_staged) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_inplace_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char *const subjects[] = {"User", "Server", "Client", "Cache"};
+    for (size_t i = 0; i < sizeof(subjects) / sizeof(subjects[0]); i++) {
+        char file[64];
+        snprintf(file, sizeof(file), "%s_config.go", subjects[i]);
+        write_sem_family(tmp, file, subjects[i]);
+    }
+    char db_staged[512];
+    char db_inplace[512];
+    snprintf(db_staged, sizeof(db_staged), "%s/staged.db", tmp);
+    snprintf(db_inplace, sizeof(db_inplace), "%s/inplace.db", tmp);
+
+    cbm_incremental_route_t route_staged = CBM_INCREMENTAL_ROUTE_NOOP;
+    cbm_incremental_route_t route_inplace = CBM_INCREMENTAL_ROUTE_NOOP;
+    bool staged_ran_inplace = true;
+    bool inplace_ran_inplace = false;
+    inplace_index_and_edit(tmp, db_staged, false, &route_staged, &staged_ran_inplace);
+    inplace_index_and_edit(tmp, db_inplace, true, &route_inplace, &inplace_ran_inplace);
+    cbm_pipeline_incremental_test_reset_faults();
+    ASSERT_EQ(route_staged, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(route_inplace, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_FALSE(staged_ran_inplace); /* flag off: today's staged route */
+    ASSERT_TRUE(inplace_ran_inplace);
+
+    /* Raw read-only handles: a store open could change the journal mode. */
+    sqlite3 *a = NULL;
+    sqlite3 *b = NULL;
+    ASSERT_EQ(sqlite3_open_v2(db_staged, &a, SQLITE_OPEN_READONLY, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open_v2(db_inplace, &b, SQLITE_OPEN_READONLY, NULL), SQLITE_OK);
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(b, "PRAGMA journal_mode;", -1, &st, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(st, 0), "delete");
+    sqlite3_finalize(st);
+    char journal[600];
+    snprintf(journal, sizeof(journal), "%s-journal", db_inplace);
+    ASSERT_FALSE(cbm_file_exists(journal));
+
+    int rows = 0;
+    ASSERT_TRUE(sem_same_rows(a, b,
+                              "SELECT label, qualified_name, file_path, start_line, end_line,"
+                              " properties FROM nodes ORDER BY qualified_name, label",
+                              &rows));
+    ASSERT_GT(rows, 0);
+    ASSERT_TRUE(sem_same_rows(a, b,
+                              "SELECT e.type, s.qualified_name, t.qualified_name, e.properties"
+                              " FROM edges e JOIN nodes s ON s.id = e.source_id"
+                              " JOIN nodes t ON t.id = e.target_id ORDER BY 1, 2, 3, 4",
+                              &rows));
+    ASSERT_GT(rows, 0);
+    /* The edit really landed: the added function is in the in-place graph. */
+    ASSERT_EQ(sqlite3_prepare_v2(b,
+                                 "SELECT COUNT(*) FROM nodes WHERE qualified_name LIKE "
+                                 "'%UserInplaceAdded'",
+                                 -1, &st, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    ASSERT_EQ(sqlite3_column_int(st, 0), 1);
+    sqlite3_finalize(st);
+    sqlite3_close(a);
+    sqlite3_close(b);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* Every SEMANTICALLY_RELATED edge carries "p": the calibrated probability for
  * its score AS STORED (three decimals), so one shown score has one p. */
 TEST(pipeline_semantic_edges_carry_p) {
@@ -40885,6 +40990,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_semantic_batched_matches_unbatched);
     RUN_TEST(pipeline_semantic_pair_signals_never_change_the_graph);
     RUN_TEST(pipeline_semantic_delta_closure_matches_full_scorer);
+    RUN_TEST(pipeline_incremental_inplace_matches_staged);
     RUN_TEST(pipeline_semantic_edges_carry_p);
     RUN_TEST(pipeline_doc_candidates_published_and_kept_by_delta);
     RUN_TEST(pipeline_doc_candidates_off_stores_none_and_keeps_graph);
