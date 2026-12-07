@@ -609,18 +609,37 @@ int cbm_pipeline_importance_dirty_capture(cbm_store_t *store, const char *projec
     return ok ? 0 : -1;
 }
 
-static const char *const kImportanceDeltaSQL =
-    "UPDATE nodes SET properties = COALESCE(cbm_imp_set(properties,"
-    " cbm_imp_score(name, file_path,"
-    "  (SELECT COUNT(*) FROM edges e WHERE e.project = ?1 AND e.target_id = nodes.id"
+/* Two statements, so only rows whose stored properties actually move are
+ * written (r4b): the UPDATE used to rewrite every candidate row even when the
+ * score came out identical, dirtying their pages into the WAL that the seal
+ * checkpoint then copies back. Candidates are driven from an explicit id set
+ * (new ids, dirty edge targets, dirty-name definitions via idx_nodes_name)
+ * rather than an OR over a scan of every project node. The rescore lands in a
+ * temp (memory) table first; the counter still reports rows RESCORED, the
+ * same quantity the single-statement form reported. */
+static const char *const kImportanceDeltaScoreSQL =
+    "INSERT INTO cbm_imp_new(id, props)"
+    " SELECT n.id, cbm_imp_set(n.properties,"
+    " cbm_imp_score(n.name, n.file_path,"
+    "  (SELECT COUNT(*) FROM edges e WHERE e.project = ?1 AND e.target_id = n.id"
     "   AND e.type IN ('CALLS','USAGE')),"
     "  (SELECT COUNT(DISTINCT n2.file_path) FROM nodes n2 WHERE n2.project = ?1"
-    "   AND n2.name = nodes.name),"
-    "  EXISTS(SELECT 1 FROM edges e WHERE e.project = ?1 AND e.target_id = nodes.id"
-    "   AND e.type = 'TESTS'))), properties)"
-    " WHERE project = ?1 AND label IN ('Function','Method','Class')"
-    " AND (id > ?2 OR id IN (SELECT id FROM cbm_imp_dirty_ids)"
-    "      OR name IN (SELECT name FROM cbm_imp_dirty_names))";
+    "   AND n2.name = n.name),"
+    "  EXISTS(SELECT 1 FROM edges e WHERE e.project = ?1 AND e.target_id = n.id"
+    "   AND e.type = 'TESTS')))"
+    " FROM nodes n"
+    " WHERE n.id IN (SELECT id FROM nodes WHERE project = ?1 AND id > ?2"
+    "                UNION SELECT id FROM cbm_imp_dirty_ids"
+    "                UNION SELECT x.id FROM cbm_imp_dirty_names d"
+    "                  JOIN nodes x ON x.project = ?1 AND x.name = d.name)"
+    " AND n.project = ?1 AND n.label IN ('Function','Method','Class')";
+
+/* NULL props (non-object blob) leaves the row untouched, exactly as the old
+ * COALESCE(cbm_imp_set(...), properties) did. */
+static const char *const kImportanceDeltaWriteSQL =
+    "UPDATE nodes SET properties = cbm_imp_new.props FROM cbm_imp_new"
+    " WHERE nodes.id = cbm_imp_new.id AND cbm_imp_new.props IS NOT NULL"
+    " AND nodes.properties IS NOT cbm_imp_new.props";
 
 int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *project,
                                             int64_t new_id_floor) {
@@ -653,8 +672,13 @@ int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *proj
         ok = sqlite3_step(nm) == SQLITE_DONE;
     }
     sqlite3_finalize(nm);
+    ok = ok && sqlite3_exec(db,
+                            "CREATE TEMP TABLE IF NOT EXISTS cbm_imp_new("
+                            "id INTEGER PRIMARY KEY, props TEXT);"
+                            "DELETE FROM cbm_imp_new;",
+                            NULL, NULL, NULL) == SQLITE_OK;
     sqlite3_stmt *st = NULL;
-    ok = ok && sqlite3_prepare_v2(db, kImportanceDeltaSQL, -1, &st, NULL) == SQLITE_OK;
+    ok = ok && sqlite3_prepare_v2(db, kImportanceDeltaScoreSQL, -1, &st, NULL) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 2, new_id_floor);
@@ -662,6 +686,12 @@ int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *proj
     }
     sqlite3_finalize(st);
     int changed = ok ? sqlite3_changes(db) : 0;
+    int written = 0;
+    ok = ok && sqlite3_exec(db, kImportanceDeltaWriteSQL, NULL, NULL, NULL) == SQLITE_OK;
+    if (ok) {
+        written = sqlite3_changes(db);
+        ok = sqlite3_exec(db, "DELETE FROM cbm_imp_new;", NULL, NULL, NULL) == SQLITE_OK;
+    }
     if (!ok) {
         cbm_log_error("importance.delta_failed", "err", sqlite3_errmsg(db));
         cbm_store_rollback(store);
@@ -672,6 +702,7 @@ int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *proj
     }
     uint64_t rows = (uint64_t)(changed > 0 ? changed : 0);
     atomic_fetch_add_explicit(&g_importance_store_rows, rows, memory_order_relaxed);
-    cbm_log_info("pass.importance_delta", "symbols", itoa_imp(rows));
+    cbm_log_info("pass.importance_delta", "symbols", itoa_imp(rows), "written",
+                 itoa_imp((uint64_t)(written > 0 ? written : 0)));
     return 0;
 }

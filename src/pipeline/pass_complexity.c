@@ -401,7 +401,11 @@ void cbm_pipeline_pass_complexity(cbm_pipeline_ctx_t *ctx) {
  * with the same traversal as the in-memory pass (only the gathering differs)
  * and BEFORE the importance rescore, so the keys land where a full build puts
  * them. Existing keys are rewritten in place; absent ones are appended. A
- * failure fails the delta route, which then rebuilds in full. */
+ * row whose properties already carry the recomputed pair is NOT rewritten
+ * (r4b): a one-file edit leaves almost every function's value unchanged, and
+ * rewriting all of them dirtied every node page into the WAL the publish
+ * checkpoint then copies. A failure fails the delta route, which then
+ * rebuilds in full. */
 
 /* properties with transitive_loop_depth/recursive set: rewritten in place
  * when present, appended exactly as the in-memory pass appends otherwise.
@@ -602,19 +606,22 @@ int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *proj
     cbm_arena_init_lazy(&arena, CBM_ARENA_DEFAULT_BLOCK_SIZE);
     tld_graph_t g = {0};
     int *tld = NULL;
+    int written = 0;
     bool ok = tld_gather_store(db, project, &arena, &g) && (!g.maxid || tld_run(&g, &tld));
     if (ok && g.seed_count && cbm_store_begin(store) == CBM_STORE_OK) {
         sqlite3_stmt *st = NULL;
         ok = sqlite3_prepare_v2(db,
                                 "UPDATE nodes SET properties = cbm_cx_set(properties, ?1, ?2) "
-                                "WHERE id = ?3",
+                                "WHERE id = ?3 AND properties IS NOT "
+                                "cbm_cx_set(properties, ?1, ?2)",
                                 -1, &st, NULL) == SQLITE_OK;
         for (int i = 0; ok && i < g.seed_count; i++) {
             int64_t id = g.seeds[i].id;
             ok = sqlite3_bind_int(st, 1, tld[id]) == SQLITE_OK &&
                  sqlite3_bind_int(st, 2, g.recursive[id] ? 1 : 0) == SQLITE_OK &&
-                 sqlite3_bind_int64(st, 3, id) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE &&
-                 sqlite3_reset(st) == SQLITE_OK;
+                 sqlite3_bind_int64(st, 3, id) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE;
+            written += ok ? sqlite3_changes(db) : 0;
+            ok = ok && sqlite3_reset(st) == SQLITE_OK;
         }
         sqlite3_finalize(st);
         if (!ok) {
@@ -626,7 +633,8 @@ int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *proj
     } else if (ok && g.seed_count) {
         ok = false;
     }
-    cbm_log_info("pass.complexity_store", "functions", itoa_cx(g.seed_count));
+    cbm_log_info("pass.complexity_store", "functions", itoa_cx(g.seed_count), "written",
+                 itoa_cx(written));
     cbm_free(CBM_MEM_CLASS_OTHER, tld);
     tld_graph_free(&g);
     cbm_arena_destroy(&arena);
