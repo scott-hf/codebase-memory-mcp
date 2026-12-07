@@ -506,3 +506,24 @@ Findings:
 - Suites on this commit: `pipeline` 562 passed/1 skipped, `store_pragmas` 14, `importance` 13, `daemon_runtime` 50/1 skipped, `tests/test_resident_worker.py` pass.
 - Fixes found by the combined run: memo file now lives next to the live DB (staged runs wrote it next to the discarded stage file); in-place test uses a body-only edit (a new function name makes the planner decline closure repair by design).
 - All three flags default off.
+
+## Round 7 quiet-machine result (perf-r7, 2026-12-07)
+
+Edit wall time, ms, one-line `.as` edit, runs 2-5 (`fast`), then no-edit `fast`.
+Script: `docs/perf/incremental-profile.sh`, `full fast fast fast fast noop`, one config at a time, order base, inplace, resident, memo, all.
+Quiet-machine condition: another lane's compiler jobs held CPU at 25-100% for ~30 min, so the first base run (CPU 21% before, 29% after) was noisy. Inplace, resident, memo and all started at 7-10% CPU. Base was rerun at 13% CPU (row "base, rerun") and is the one to compare against.
+
+| Config | run 2 | run 3 | run 4 | run 5 | noop | CPU before |
+|---|---|---|---|---|---|---|
+| base, first run (noisy) | 3388 | 3752 | 2172 | 2031 | 507 | 21% |
+| base, rerun (quiet) | 2009 | 1986 | 2165 | 1956 | 620 | 13% |
+| `CBM_INCR_INPLACE=1` | 1713 | 1595 | 1776 | 1591 | 418 | 10% |
+| `CBM_RESIDENT_WORKER=1` | 1989 | 1748 | 1792 | 1870 | 372 | 10% |
+| `CBM_SEM_PERSIST_CORPUS=1` | 1807 | 1671 | 1973 | 1633 | 438 | 7% |
+| all three | 1487 | 1530 | 1527 | 1837 | 382 | 10% |
+
+Findings:
+- On a quiet machine the base edit refresh is ~2.0 s (median 2.0 s). Round 6 base figures (5.5-14 s) were machine noise.
+- In-place about -0.3 s (1.6-1.8 s), memo about -0.25 s, resident about -0.15 s, all three about -0.5 s (1.5-1.8 s). All gains are small relative to the ~2 s base and run-to-run spread is ~0.2 s, so only "all three" and in-place are clearly outside noise.
+- The <1 s target is still not met by any config. Noop refresh is 0.37-0.62 s.
+- All three flags remain default off. No source or build changes in this round (existing `build/c/codebase-memory-mcp.exe`).
