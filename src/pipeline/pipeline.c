@@ -3270,7 +3270,8 @@ static int remove_stage_files(const char *stage_path);
  * previous generation, so it rebuilds in full. */
 static void materialize_stage_backup(cbm_pipeline_t *p) {
     p->stage_backup_pending = false;
-    p->backup_succeeded = cbm_store_backup_path(p->live_db_path, p->db_path) == CBM_STORE_OK;
+    p->backup_succeeded =
+        cbm_store_copy_sealed_path(p->live_db_path, p->db_path) == CBM_STORE_OK;
     if (!p->backup_succeeded) {
         cbm_log_warn("pipeline.stage", "action", "backup_failed_full_rebuild", "path",
                      p->live_db_path);

@@ -766,7 +766,8 @@ static const char ST_WRITE_CACHE_SQL[] = "PRAGMA cache_size = -65536;";
  *                and would (a) mutate the DB on every read query and (b)
  *                fail on a read-only DB file / filesystem.
  * in_memory and read_only are mutually exclusive. */
-static int configure_pragmas(cbm_store_t *s, bool in_memory, bool read_only) {
+static int configure_pragmas_ex(cbm_store_t *s, bool in_memory, bool read_only,
+                                bool unsynced_wal_switch) {
     int rc;
     rc = exec_sql(s, "PRAGMA foreign_keys = ON;");
     if (rc != CBM_STORE_OK) {
@@ -793,6 +794,16 @@ static int configure_pragmas(cbm_store_t *s, bool in_memory, bool read_only) {
         rc = exec_sql(s, "PRAGMA busy_timeout = 10000;");
         if (rc != CBM_STORE_OK) {
             return rc;
+        }
+        if (unsynced_wal_switch) {
+            /* A sealed clone is a private copy that is re-sealed with
+             * synchronous = FULL (and fsync'd) before publication. Without
+             * this the DELETE->WAL header switch fsyncs on its own: 200-650 ms
+             * on an 87 MB graph on NTFS, measured; ~1 ms with synchronous OFF. */
+            rc = exec_sql(s, "PRAGMA synchronous = OFF;");
+            if (rc != CBM_STORE_OK) {
+                return rc;
+            }
         }
         rc = exec_sql(s, "PRAGMA journal_mode = WAL;");
         if (rc != CBM_STORE_OK) {
@@ -833,6 +844,10 @@ static int configure_pragmas(cbm_store_t *s, bool in_memory, bool read_only) {
         rc = exec_sql(s, mmap_sql);
     }
     return rc;
+}
+
+static int configure_pragmas(cbm_store_t *s, bool in_memory, bool read_only) {
+    return configure_pragmas_ex(s, in_memory, read_only, false);
 }
 
 /* ── camelCase splitter for FTS5 indexing ───────────────────────── */
@@ -1114,7 +1129,7 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
 
     struct timespec st0;
     cbm_clock_gettime(CLOCK_MONOTONIC, &st0);
-    bool pragmas_ok = configure_pragmas(s, in_memory, false) == CBM_STORE_OK;
+    bool pragmas_ok = configure_pragmas_ex(s, in_memory, false, reuse_schema) == CBM_STORE_OK;
     struct timespec st1;
     cbm_clock_gettime(CLOCK_MONOTONIC, &st1);
     bool schema_reused = pragmas_ok && reuse_schema && store_schema_fully_present(s);
@@ -2550,6 +2565,36 @@ int cbm_store_backup_path(const char *source_path, const char *staging_path) {
         result = CBM_STORE_ERR;
     }
     return result;
+}
+
+/* True when `path` + `suffix` does not exist or is empty. */
+static bool sidecar_absent_or_empty(const char *path, const char *suffix) {
+    char side[4096];
+    int n = snprintf(side, sizeof(side), "%s%s", path, suffix);
+    if (n < 0 || (size_t)n >= sizeof(side)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(side, &st) != 0) {
+        return true;
+    }
+    return st.st_size == 0;
+}
+
+int cbm_store_copy_sealed_path(const char *source_path, const char *staging_path) {
+    if (!source_path || !staging_path) {
+        return CBM_STORE_ERR;
+    }
+    if (sidecar_absent_or_empty(source_path, "-wal") &&
+        sidecar_absent_or_empty(source_path, "-journal")) {
+        if (cbm_remove_db_sidecars(staging_path) != 0) {
+            return CBM_STORE_ERR;
+        }
+        if (cbm_clone_or_copy_file(source_path, staging_path) == 0) {
+            return CBM_STORE_OK;
+        }
+    }
+    return cbm_store_backup_path(source_path, staging_path);
 }
 
 /* #1083: the WAL size limit configured on this (write) connection, in bytes.

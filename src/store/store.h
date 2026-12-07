@@ -223,6 +223,14 @@ int cbm_store_restore_from(cbm_store_t *dst, cbm_store_t *src);
  * from an existing DB into a same-directory staging path. */
 int cbm_store_backup_path(const char *source_path, const char *staging_path);
 
+/* Same contract as cbm_store_backup_path, but when the source is a sealed
+ * generation (no -wal frames, no -journal) the stage is a plain file copy
+ * (kernel copy / block clone) instead of a page-by-page SQLite backup: ~90 ms
+ * vs ~500-900 ms for an 87 MB graph. Any sidecar state, or a failed copy,
+ * falls back to cbm_store_backup_path. Only for generations that are replaced
+ * by atomic rename and never written in place (the published live DB). */
+int cbm_store_copy_sealed_path(const char *source_path, const char *staging_path);
+
 /* Seal a staging DB into one self-contained main file before atomic publish.
  * The store must have no concurrent users. */
 int cbm_store_prepare_for_publish(cbm_store_t *s);

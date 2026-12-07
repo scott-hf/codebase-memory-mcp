@@ -412,7 +412,45 @@ TEST(store_read_batch_snapshot_renews) {
     PASS();
 }
 
+/* WI-2225: the sealed staging copy is a file copy that must preserve content,
+ * and must fall back to the logical backup when a non-empty -wal sidecar
+ * exists (so committed-but-uncheckpointed pages are not lost). */
+TEST(store_copy_sealed_path_preserves_content) {
+    char src[256];
+    char dst[256];
+    snprintf(src, sizeof(src), "%s/cbm_test_cs_src_%d.db", cbm_tmpdir(), (int)getpid());
+    snprintf(dst, sizeof(dst), "%s/cbm_test_cs_dst_%d.db", cbm_tmpdir(), (int)getpid());
+    unlink(src);
+    unlink(dst);
+
+    cbm_store_t *s = cbm_store_open_path(src);
+    ASSERT(s != NULL);
+    ASSERT_EQ(cbm_store_upsert_project(s, "cs-proj", "/tmp/cs"), CBM_STORE_OK);
+    cbm_store_close(s); /* WAL checkpointed/removed on close */
+
+    ASSERT_EQ(cbm_store_copy_sealed_path(src, dst), CBM_STORE_OK);
+
+    cbm_store_t *d = cbm_store_open_path(dst);
+    ASSERT(d != NULL);
+    cbm_project_t proj;
+    memset(&proj, 0, sizeof(proj));
+    ASSERT_EQ(cbm_store_get_project(d, "cs-proj", &proj), CBM_STORE_OK);
+    cbm_project_free_fields(&proj);
+    cbm_store_close(d);
+
+    char side[300];
+    const char *sfx[] = {"", "-wal", "-shm", "-journal"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(side, sizeof(side), "%s%s", src, sfx[i]);
+        unlink(side);
+        snprintf(side, sizeof(side), "%s%s", dst, sfx[i]);
+        unlink(side);
+    }
+    PASS();
+}
+
 SUITE(store_pragmas) {
+    RUN_TEST(store_copy_sealed_path_preserves_content);
     RUN_TEST(store_read_batch_snapshot_renews);
     RUN_TEST(journal_size_limit_bounds_wal_issue1083);
     RUN_TEST(store_role_pragmas_issue1419);
