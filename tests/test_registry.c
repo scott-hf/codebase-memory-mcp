@@ -1562,6 +1562,21 @@ TEST(name_guess_as_binds_ufunction_only) {
      * receiver: vetoed; the bare spelling above stays bound */
     res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "pc.Fire", "proj.as.row");
     ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    /* a receiver variable resembling the class is no evidence: qualified_suffix needs the exact
+     * owner as qualifier, and a dotted callee never rides unique_name */
+    {
+        cbm_resolution_t g = {.qualified_name = "proj.hdr.UMyLib.Spin",
+                              .strategy = "qualified_suffix",
+                              .confidence = 0.9,
+                              .candidate_count = 2};
+        ASSERT_FALSE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "UMyLib::Spin"));
+        ASSERT_FALSE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "UMyLib.Spin"));
+        ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "MyLib.Spin"));
+        ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "Lib.Spin"));
+        g.strategy = "unique_name";
+        g.candidate_count = 1;
+        ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "Lib.Spin"));
+    }
     /* the out-of-line .cpp definition inherits the mark by Class.Method tail */
     ASSERT_TRUE(cbm_registry_is_reflected(r, "proj.Private.UGun.Fire"));
     ASSERT_FALSE(cbm_registry_is_reflected(r, "proj.Private.UGun.Reload"));

@@ -3646,6 +3646,48 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
     return cbm_registry_name_guess_vetoed_call(r, caller_lang, res, NULL);
 }
 
+/* A qualified_suffix answer onto a reflected C++ function stands only when the callee's qualifier
+ * IS the owning class (`UMyLib::Fn`, `UMyLib.Fn`): a receiver variable that merely resembles the
+ * class (`FloorPlan.GetX` against AFloorPlan::GetX) is no evidence. NULL callee = unknown: keep. */
+static bool reflected_qualifier_is_owner(const char *target_qn, const char *callee_name) {
+    if (!callee_name) {
+        return true;
+    }
+    const char *sep = strstr(callee_name, "::");
+    size_t sep_len = 2;
+    const char *dot = strrchr(callee_name, '.');
+    const char *last_colons = NULL;
+    for (const char *p = callee_name; (p = strstr(p, "::")) != NULL; p += 2) {
+        last_colons = p;
+    }
+    if (last_colons && (!dot || last_colons > dot)) {
+        sep = last_colons;
+    } else if (dot) {
+        sep = dot;
+        sep_len = 1;
+    }
+    (void)sep_len;
+    if (!sep) {
+        return true; /* bare name: no receiver to doubt */
+    }
+    const char *q_end = sep;
+    const char *q_start = q_end;
+    while (q_start > callee_name && q_start[-1] != '.' && q_start[-1] != ':') {
+        q_start--;
+    }
+    size_t qlen = (size_t)(q_end - q_start);
+    const char *last = strrchr(target_qn, '.');
+    if (!last || qlen == 0) {
+        return false;
+    }
+    const char *o_end = last;
+    const char *o_start = o_end;
+    while (o_start > target_qn && o_start[-1] != '.') {
+        o_start--;
+    }
+    return (size_t)(o_end - o_start) == qlen && strncmp(o_start, q_start, qlen) == 0;
+}
+
 /* `callee_name` (NULL = unknown) is the spelling at the call site. A unique_name answer for an
  * AngelScript call onto a reflected C++ function stands only for a bare call: `PC.GetControlledPawn`
  * names a member of some receiver, and a lone project UFUNCTION of the same name is no evidence
@@ -3675,7 +3717,8 @@ bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage ca
          * (`UMyLib::Fn`, qualified_suffix) or the only candidate in the project (unique_name). */
         if ((target_lang == CBM_LANG_CPP || target_lang == CBM_LANG_C) &&
             cbm_registry_is_reflected(r, res->qualified_name) &&
-            (strcmp(res->strategy, "qualified_suffix") == 0 ||
+            ((strcmp(res->strategy, "qualified_suffix") == 0 &&
+              reflected_qualifier_is_owner(res->qualified_name, callee_name)) ||
              (strcmp(res->strategy, "unique_name") == 0 && res->candidate_count <= 1 &&
               !(callee_name && (strchr(callee_name, '.') || strstr(callee_name, "::")))))) {
             return false;
