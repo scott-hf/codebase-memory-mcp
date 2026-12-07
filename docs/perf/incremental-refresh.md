@@ -30,9 +30,8 @@ this doc is the full cost picture so the next pass does not start from scratch.
 | Round 3 (no git spawn in non-git tree, monitor stop slices) | 2800-3300 measured pre-fix; fix gain est. 250-450, unconfirmed |
 | Round 4 (R4a/b/c merged, 2f0a4fe9) | see "Round 4 result" below |
 | Round 5 (importance plan pins, background stage flush; incr-r5) | 2200-2900 on a noisy machine; publish -150..-250, importance -140; see "Round 5 result" |
-| No-edit `fast` call | ~925 (R4: 539) |
-
 | Round 6b (resident worker, `CBM_RESIDENT_WORKER=1`, opt-in) | ~60-130 saved per refresh; below run-to-run noise, see "Round 6b" |
+| No-edit `fast` call | ~925 (R4: 539) |
 
 ## Bucket table (round 3 pre-fix, `fast`, 3015 ms wall)
 
