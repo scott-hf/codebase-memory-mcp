@@ -4146,6 +4146,104 @@ static const char *spring_class_route_prefix(CBMArena *a, TSNode class_node, con
     return NULL;
 }
 
+/* C++ Unreal Engine: `UFUNCTION(BlueprintCallable, ...)` is a macro invocation, not a grammar
+ * node, so the C++ grammar parses it as whatever fits (a call ERROR, a field_declaration with a
+ * parenthesized declarator, or a bare declaration, sometimes merged with the previous `public:` /
+ * GENERATED_BODY() text). The macro is the TAIL of the named sibling that precedes the function
+ * declaration, so match it textually: the last `UFUNCTION(` with an identifier boundary whose
+ * balanced argument list ends exactly at the end of the sibling. Returns the macro text length (0
+ * if none) and its start in *out_start. String literals inside the arguments are skipped. */
+static size_t cpp_ufunction_tail(const char *t, size_t len, size_t *out_start) {
+    static const char kName[] = "UFUNCTION";
+    const size_t nlen = sizeof(kName) - 1;
+    while (len > 0 && (t[len - 1] == ' ' || t[len - 1] == '\t' || t[len - 1] == '\r' ||
+                       t[len - 1] == '\n')) {
+        len--;
+    }
+    if (len < nlen + 2 || t[len - 1] != ')') {
+        return 0;
+    }
+    for (size_t i = len - nlen - 1; i + 1 > 0; i--) {
+        if (memcmp(t + i, kName, nlen) != 0) {
+            continue;
+        }
+        if (i > 0 && (isalnum((unsigned char)t[i - 1]) || t[i - 1] == '_')) {
+            continue;
+        }
+        size_t j = i + nlen;
+        while (j < len && (t[j] == ' ' || t[j] == '\t' || t[j] == '\r' || t[j] == '\n')) {
+            j++;
+        }
+        if (j >= len || t[j] != '(') {
+            continue;
+        }
+        int depth = 0;
+        char quote = 0;
+        for (; j < len; j++) {
+            char c = t[j];
+            if (quote) {
+                if (c == '\\' && j + 1 < len) {
+                    j++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')' && --depth == 0) {
+                break;
+            }
+        }
+        if (depth == 0 && j + 1 == len) {
+            *out_start = i;
+            return len - i;
+        }
+        /* an earlier UFUNCTION( that does not end the text is not the decorator; keep looking
+         * only while the identifier scan can still match a nested one (rare), so stop here */
+        return 0;
+    }
+    return 0;
+}
+
+/* The UFUNCTION(...) macro text preceding a C++ function declaration/definition `node`, or NULL.
+ * Only the nearest named non-comment sibling is inspected. */
+static const char *cpp_ufunction_decorator(CBMArena *a, TSNode node, const char *source) {
+    const char *k = ts_node_type(node);
+    bool fnlike = strcmp(k, "function_definition") == 0;
+    if (!fnlike && (strcmp(k, "field_declaration") == 0 || strcmp(k, "declaration") == 0)) {
+        TSNode d = ts_node_child_by_field_name(node, TS_FIELD("declarator"));
+        fnlike = !ts_node_is_null(d) && strstr(ts_node_type(d), "function_declarator") != NULL;
+        if (!fnlike && !ts_node_is_null(d)) {
+            /* pointer/reference-returning: `UObject* Make();` wraps the function_declarator */
+            for (TSNode w = d; !ts_node_is_null(w); w = ts_node_child_by_field_name(w, TS_FIELD("declarator"))) {
+                if (strcmp(ts_node_type(w), "function_declarator") == 0) {
+                    fnlike = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!fnlike) {
+        return NULL;
+    }
+    TSNode prev = ts_node_prev_sibling(node);
+    while (!ts_node_is_null(prev)) {
+        if (ts_node_is_named(prev) && !is_comment_node(ts_node_type(prev))) {
+            uint32_t s = ts_node_start_byte(prev);
+            uint32_t e = ts_node_end_byte(prev);
+            size_t start = 0;
+            size_t n = cpp_ufunction_tail(source + s, e - s, &start);
+            if (n == 0) {
+                return NULL;
+            }
+            return cbm_arena_sprintf(a, "%.*s", (int)n, source + s + start);
+        }
+        prev = ts_node_prev_sibling(prev);
+    }
+    return NULL;
+}
+
 // Extract decorator names from preceding decorator/annotation nodes
 // Count annotations inside a Java/Kotlin/C# "modifiers" node.
 static int count_modifier_annotations(TSNode modifiers, const CBMLangSpec *spec) {
@@ -4355,6 +4453,17 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
 
     int total = count + mod_count + child_count;
     if (total == 0) {
+        if (lang == CBM_LANG_CPP) {
+            const char *macro = cpp_ufunction_decorator(a, node, source);
+            if (macro) {
+                const char **one = (const char **)cbm_arena_alloc(a, sizeof(const char *) * 2);
+                if (one) {
+                    one[0] = macro;
+                    one[1] = NULL;
+                    return one;
+                }
+            }
+        }
         return NULL;
     }
 

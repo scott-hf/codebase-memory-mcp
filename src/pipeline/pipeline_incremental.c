@@ -1702,6 +1702,7 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
                    cbm_registry_test_double_path(node->file_path);
     cbm_registry_add_lang_in_module(seed->registry, node->name, node->qualified_name, node->label,
                                     lang, prefix_len, is_test);
+    cbm_registry_mark_reflected_json(seed->registry, node->qualified_name, node->properties_json);
     if (node->properties_json) {
         const char *mask = strstr(node->properties_json, "\"param_default_mask\":\"");
         const char *count = strstr(node->properties_json, "\"selector_param_count\":");

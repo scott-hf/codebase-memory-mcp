@@ -500,6 +500,57 @@ TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546) {
     PASS();
 }
 
+/* C++ UFUNCTION(...) is a macro the grammar mis-parses; the macro text that ends the preceding
+ * sibling is extracted as a decorator of the function declaration (same shape as the AS
+ * ue_decorator), whatever error shape the grammar chose, and only for functions. */
+TEST(extract_cpp_ufunction_macro_decorators) {
+    const char *src = "UCLASS()\n"
+                      "class UFoo : public UObject {\n"
+                      "  GENERATED_BODY()\n"
+                      "public:\n"
+                      "  UFUNCTION(BlueprintCallable, Category = \"A)B\")\n"
+                      "  void Hit(int d) {}\n"
+                      "\n"
+                      "  UFUNCTION(BlueprintPure)\n"
+                      "  static int Get() { return 1; }\n"
+                      "\n"
+                      "  UFUNCTION()\n"
+                      "  virtual float Run(float x) const { return x; }\n"
+                      "\n"
+                      "  UFUNCTION(BlueprintCallable)\n"
+                      "  UObject* Make(int a) { return 0; }\n"
+                      "\n"
+                      "  void Plain(int a) {}\n"
+                      "\n"
+                      "  UPROPERTY(EditAnywhere)\n"
+                      "  int X;\n"
+                      "};\n"
+                      "UFUNCTION(BlueprintCallable)\n"
+                      "void FreeFn(int a) {}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "Foo.h");
+    ASSERT_NOT_NULL(r);
+    const char *with[] = {"Hit", "Get", "Run", "Make", "FreeFn"};
+    for (size_t i = 0; i < sizeof(with) / sizeof(with[0]); i++) {
+        const CBMDefinition *d = splice_def(r, with[i]);
+        ASSERT_NOT_NULL(d);
+        ASSERT_NOT_NULL(d->decorators);
+        ASSERT_NOT_NULL(d->decorators[0]);
+        ASSERT_TRUE(strncmp(d->decorators[0], "UFUNCTION(", 10) == 0);
+        ASSERT_NULL(d->decorators[1]);
+    }
+    ASSERT_NOT_NULL(strstr(splice_def(r, "Hit")->decorators[0], "Category"));
+    ASSERT_NOT_NULL(strstr(splice_def(r, "Get")->decorators[0], "BlueprintPure"));
+    const CBMDefinition *plain = splice_def(r, "Plain");
+    ASSERT_NOT_NULL(plain);
+    ASSERT_NULL(plain->decorators);
+    const CBMDefinition *x = splice_def(r, "X");
+    if (x) {
+        ASSERT_NULL(x->decorators);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Splices in a macro and a line comment, which the grammar already read with
  * CRLF, still do; the preprocessed second pass sees the rewritten bytes too. */
 /* AngelScript: the forked C++ grammar reads the Hazelight dialect with no ERROR/MISSING:
@@ -17929,6 +17980,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
     RUN_TEST(extract_cpp_crlf_string_splice_keeps_later_functions_issue1546);
     RUN_TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546);
+    RUN_TEST(extract_cpp_ufunction_macro_decorators);
     RUN_TEST(extract_angelscript_decorators_default_event_optional_semicolon);
     RUN_TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546);
     RUN_TEST(macro_check_reads_no_source_for_regions_outside_functions_issue1735);

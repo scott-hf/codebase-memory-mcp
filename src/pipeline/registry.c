@@ -160,6 +160,9 @@ struct cbm_registry {
      * lookups that read `Owner.m` as `Owner#object.m` run only then, so every
      * registry without one resolves exactly as before. */
     bool scala_object_fences;
+    /* qn (borrowed exact-map key) -> 1 for a C++ function whose declaration carries a
+     * UFUNCTION(...) decorator: the only C++ an AngelScript caller can reach by reflection. */
+    CBMHashTable *reflected;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -1799,6 +1802,9 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
     }
+    if (r->reflected) {
+        cbm_ht_free(r->reflected);
+    }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
     for (int i = 0; i < r->label_pool_n; i++) {
@@ -2187,6 +2193,50 @@ void cbm_registry_set_swift_signature(cbm_registry_t *r, const char *qualified_n
     cbm_free(CBM_MEM_CLASS_OTHER, cbm_ht_get(r->swift_signatures, owned));
     cbm_ht_set(r->swift_signatures, owned, sig);
     swift_index_overload(r, qualified_name, owned);
+}
+
+/* Record `qualified_name` as UFUNCTION-reflected when its decorators carry a UFUNCTION(...) macro
+ * (C++ only: the decorator text comes from extract_decorators' macro fallback). */
+void cbm_registry_mark_reflected(cbm_registry_t *r, const char *qualified_name,
+                                 const char *const *decorators) {
+    if (!r || !qualified_name || !decorators) {
+        return;
+    }
+    bool hit = false;
+    for (int i = 0; decorators[i]; i++) {
+        if (strncmp(decorators[i], "UFUNCTION", 9) == 0) {
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        return;
+    }
+    const char *owned = cbm_ht_get_key(r->exact, qualified_name);
+    if (!owned) {
+        return;
+    }
+    if (!r->reflected) {
+        r->reflected = cbm_ht_create(CBM_SZ_512);
+        if (!r->reflected) {
+            return;
+        }
+    }
+    cbm_ht_set(r->reflected, owned, (void *)(uintptr_t)1);
+}
+
+/* As cbm_registry_mark_reflected for a stored node: `properties_json` holds the decorators array
+ * (incremental reindex seeds the registry from graph nodes). C++ carries at most the one macro. */
+void cbm_registry_mark_reflected_json(cbm_registry_t *r, const char *qualified_name,
+                                      const char *properties_json) {
+    if (properties_json && strstr(properties_json, "\"decorators\":[\"UFUNCTION")) {
+        const char *one[] = {"UFUNCTION", NULL};
+        cbm_registry_mark_reflected(r, qualified_name, one);
+    }
+}
+
+bool cbm_registry_is_reflected(const cbm_registry_t *r, const char *qualified_name) {
+    return r && r->reflected && qualified_name && cbm_ht_get(r->reflected, qualified_name) != NULL;
 }
 
 /* A generated member (a Java record's implicit accessor) is a definition the
@@ -3585,6 +3635,15 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
      * function that merely shares the name. */
     if (caller_lang == CBM_LANG_ANGELSCRIPT && target_lang != CBM_LANG_COUNT &&
         target_lang != CBM_LANG_ANGELSCRIPT) {
+        /* Exception: AngelScript reaches C++ only through reflection, so a target declared with
+         * UFUNCTION(...) is a legitimate binding when the name is class-qualified
+         * (`UMyLib::Fn`, qualified_suffix) or the only candidate in the project (unique_name). */
+        if ((target_lang == CBM_LANG_CPP || target_lang == CBM_LANG_C) &&
+            cbm_registry_is_reflected(r, res->qualified_name) &&
+            (strcmp(res->strategy, "qualified_suffix") == 0 ||
+             (strcmp(res->strategy, "unique_name") == 0 && res->candidate_count <= 1))) {
+            return false;
+        }
         return true;
     }
     return !cbm_lang_resolution_compatible(caller_lang, target_lang);

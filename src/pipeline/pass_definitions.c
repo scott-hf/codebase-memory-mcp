@@ -540,6 +540,7 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
                            cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
+            cbm_registry_mark_reflected(ctx->registry, def->qualified_name, def->decorators);
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,

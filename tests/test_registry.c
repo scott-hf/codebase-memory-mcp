@@ -1533,6 +1533,38 @@ static cbm_resolution_t xl_resolve(const cbm_registry_t *r, CBMLanguage lang, co
     return res;
 }
 
+/* AngelScript reaches C++ only through reflection: a UFUNCTION-decorated C++ target stays bound
+ * for a unique or class-qualified name; an undecorated one (an engine-style collision) stays
+ * vetoed. */
+TEST(name_guess_as_binds_ufunction_only) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Fire", "proj.hdr.UGun.Fire", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "Reload", "proj.hdr.UGun.Reload", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "Spin", "proj.hdr.UMyLib.Spin", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "Spin", "proj.hdr.UOther.Spin", "Method", CBM_LANG_CPP, false);
+    const char *uf[] = {"UFUNCTION(BlueprintCallable)", NULL};
+    const char *other[] = {"UPROPERTY()", NULL};
+    cbm_registry_mark_reflected(r, "proj.hdr.UGun.Fire", uf);
+    cbm_registry_mark_reflected(r, "proj.hdr.UGun.Reload", other);
+    cbm_registry_mark_reflected_json(r, "proj.hdr.UMyLib.Spin",
+                                     "{\"decorators\":[\"UFUNCTION(BlueprintPure)\"]}");
+    ASSERT_TRUE(cbm_registry_is_reflected(r, "proj.hdr.UGun.Fire"));
+    ASSERT_FALSE(cbm_registry_is_reflected(r, "proj.hdr.UGun.Reload"));
+
+    cbm_resolution_t res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "Fire", "proj.as.row");
+    ASSERT_STR_EQ(res.qualified_name, "proj.hdr.UGun.Fire");
+    res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "Reload", "proj.as.row");
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    /* class-qualified static call picks the decorated one among two same-named methods */
+    res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "UMyLib.Spin", "proj.as.row");
+    ASSERT_STR_EQ(res.qualified_name, "proj.hdr.UMyLib.Spin");
+    /* a JS caller is unaffected by the AS exception */
+    res = xl_resolve(r, CBM_LANG_JAVASCRIPT, "Fire", "proj.web.x");
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(name_guess_vetoed_across_languages) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "get", "builtins.dict.get", "Method", CBM_LANG_PYTHON, false);
@@ -4005,6 +4037,7 @@ SUITE(registry) {
     RUN_TEST(perl_suppress_keeps_high_confidence_and_genuine_calls);
     RUN_TEST(cross_language_suffix_match_drops_py_vs_js);
     RUN_TEST(lang_resolution_compatible_families);
+    RUN_TEST(name_guess_as_binds_ufunction_only);
     RUN_TEST(name_guess_vetoed_across_languages);
     RUN_TEST(angelscript_name_guess_onto_cpp_vetoed);
     RUN_TEST(same_module_vetoed_across_languages);

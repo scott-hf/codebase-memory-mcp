@@ -409,6 +409,16 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
 bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_lang,
                                     const cbm_resolution_t *res);
 
+/* UFUNCTION reflection marks: a C++ function whose declaration carries a UFUNCTION(...) decorator
+ * is the only C++ an AngelScript caller can bind by name (cbm_registry_name_guess_vetoed lifts the
+ * AS to C++ veto for it). Mark at every registration site that has the decorators (full, parallel,
+ * incremental seed); the QN must already be in the registry. */
+void cbm_registry_mark_reflected(cbm_registry_t *r, const char *qualified_name,
+                                 const char *const *decorators);
+void cbm_registry_mark_reflected_json(cbm_registry_t *r, const char *qualified_name,
+                                      const char *properties_json);
+bool cbm_registry_is_reflected(const cbm_registry_t *r, const char *qualified_name);
+
 /* Relation-permitting resolve for SQL FROM/JOIN lineage usages ONLY — the one
  * consumer allowed to bind Table/View targets. Uncached (the per-file resolve
  * cache stores the default variant's relation-vetoed answers). */
