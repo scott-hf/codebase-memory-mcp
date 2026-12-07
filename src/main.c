@@ -871,6 +871,154 @@ static const char *main_index_worker_scope_request(cbm_mcp_server_t *srv, const 
     return scoped ? NULL : "session context could not be installed";
 }
 
+/* Resident index worker (CBM_RESIDENT_WORKER=1, see mcp/index_supervisor.h).
+ * After the first job's response is written the worker waits for further jobs
+ * in the supervisor's channel directory instead of exiting. Every job gets a
+ * fresh server, workspace scope and mutation leases exactly like the one-shot
+ * worker; only the process is reused, so its containment Job, memory cap,
+ * quiet timeout, maintenance observer and cohort lease all keep applying.
+ * Any channel or job error ends the process; the supervisor then falls back to
+ * an ordinary worker spawn. */
+static void main_resident_mark_done(const char *response_out) {
+    char done[MAIN_PATH_CAP];
+    int written =
+        snprintf(done, sizeof(done), "%s%s", response_out, CBM_INDEX_RESIDENT_DONE_SUFFIX);
+    if (written > 0 && (size_t)written < sizeof(done)) {
+        FILE *file = cbm_fopen(done, "wb");
+        if (file) {
+            (void)fclose(file);
+        }
+    }
+}
+
+/* 1: job claimed (args returned, response filled), 0: none waiting,
+ * -1: claimed but unreadable (the process must end). */
+static int main_resident_take_job(const char *dir, char *response, size_t response_cap,
+                                  char **args_out) {
+    *args_out = NULL;
+    char job[MAIN_PATH_CAP];
+    char taken[MAIN_PATH_CAP];
+    int job_len = snprintf(job, sizeof(job), "%s/%s", dir, CBM_INDEX_RESIDENT_JOB_FILE);
+    int taken_len = snprintf(taken, sizeof(taken), "%s/%s", dir, CBM_INDEX_RESIDENT_TAKEN_FILE);
+    if (job_len <= 0 || (size_t)job_len >= sizeof(job) || taken_len <= 0 ||
+        (size_t)taken_len >= sizeof(taken)) {
+        return -1;
+    }
+    if (!cbm_file_exists(job)) {
+        return 0;
+    }
+    if (cbm_rename_replace(job, taken) != 0) {
+        return 0; /* not visible yet; retry on the next poll */
+    }
+    char *text = cli_slurp_file(taken);
+    (void)cbm_unlink(taken);
+    if (!text) {
+        return -1;
+    }
+    char *newline = strchr(text, '\n');
+    size_t length = newline ? (size_t)(newline - text) : 0;
+    if (!newline || length == 0 || length >= response_cap || !newline[1]) {
+        free(text);
+        return -1;
+    }
+    memcpy(response, text, length);
+    response[length] = '\0';
+    memmove(text, newline + 1, strlen(newline + 1) + 1);
+    *args_out = text;
+    return 1;
+}
+
+static void main_resident_exit(const char *reason, int code) {
+    cbm_log_info("index.worker.resident.exit", "reason", reason);
+    (void)fflush(NULL);
+    _Exit(code);
+}
+
+static void main_resident_serve(cbm_project_lock_manager_t *project_locks,
+                                main_local_maintenance_context_t *maintenance_context,
+                                main_local_cli_mutation_t *mutation) {
+    enum { RESIDENT_POLL_US = 2000 };
+    const char *dir = cbm_index_worker_resident_dir();
+    uint32_t idle_ms = cbm_index_resident_idle_ms();
+    size_t budget = cbm_index_worker_memory_budget_bytes();
+    unsigned long sequence = 1;
+    char response[MAIN_PATH_CAP];
+    char idle_text[CBM_SZ_32];
+    (void)snprintf(idle_text, sizeof(idle_text), "%u", (unsigned)idle_ms);
+    cbm_log_info("index.worker.resident.ready", "idle_ms", idle_text);
+    for (;;) {
+        uint64_t deadline = cbm_now_ms() + idle_ms;
+        char *args = NULL;
+        for (;;) {
+            if (main_local_maintenance_was_cancelled(maintenance_context)) {
+                main_resident_exit("maintenance", 0);
+            }
+            int taken = main_resident_take_job(dir, response, sizeof(response), &args);
+            if (taken < 0) {
+                main_resident_exit("bad_job", SKIP_ONE);
+            }
+            if (taken > 0) {
+                break;
+            }
+            if (cbm_now_ms() >= deadline) {
+                main_resident_exit("idle", 0);
+            }
+            cbm_usleep(RESIDENT_POLL_US);
+        }
+        sequence++;
+        char sequence_text[CBM_SZ_32];
+        (void)snprintf(sequence_text, sizeof(sequence_text), "%lu", sequence);
+        cbm_index_set_worker_role_options(true, response, false, NULL, NULL, budget);
+        char *repo = cbm_mcp_get_string_arg(args, "repo_path");
+        cbm_log_info(CBM_INDEX_RESIDENT_LOG_EVENT, "seq", sequence_text, "repo", repo ? repo : "");
+        free(repo);
+
+        cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+        const char *refused =
+            srv ? main_index_worker_scope_request(srv, args) : "server unavailable";
+        char *result = NULL;
+        if (!refused) {
+            cbm_mcp_server_set_background_tasks(srv, false);
+            if (project_locks) {
+                cbm_mcp_server_set_project_mutation_guard(srv, main_local_cli_mutation_begin,
+                                                          main_local_cli_mutation_end, mutation);
+                cbm_mcp_server_set_project_mutation_try_guard(srv,
+                                                              main_local_cli_mutation_try_begin);
+            }
+            main_local_maintenance_server_bind(maintenance_context, srv);
+            result = cbm_mcp_handle_tool(srv, "index_repository", args);
+            main_local_maintenance_server_bind(maintenance_context, NULL);
+        }
+        bool cancelled = main_local_maintenance_was_cancelled(maintenance_context);
+        bool written = false;
+        if (result) {
+            FILE *file = cbm_fopen(response, "wb");
+            if (file) {
+                int write_rc = fputs(result, file);
+                int close_rc = fclose(file);
+                written = write_rc >= 0 && close_rc == 0;
+            }
+        } else if (refused) {
+            (void)fprintf(stderr, "error: request workspace scope invalid: %s\n", refused);
+        }
+        free(result);
+        cbm_mcp_server_free(srv);
+        /* Leases go before the done mark: the daemon may admit the next
+         * mutation as soon as it sees the job finish. */
+        main_local_cli_mutation_release_all(mutation);
+        free(args);
+        if (!written) {
+            main_resident_exit("job_failed", SKIP_ONE);
+        }
+        if (cancelled) {
+            /* Response is on disk; a clean exit hands it over the one-shot way. */
+            main_resident_exit("maintenance", 0);
+        }
+        (void)fflush(NULL);
+        main_resident_mark_done(response);
+    }
+}
+
 static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_locks,
                    main_local_maintenance_context_t *maintenance_context) {
     cbm_cli_output_flags_t output_flags;
@@ -908,6 +1056,7 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
         cli_strip_flag_value(&argc, argv, CBM_INDEX_WORKER_QUARANTINE_ARG);
     const char *worker_publish_fence =
         cli_strip_flag_value(&argc, argv, CBM_INDEX_WORKER_PUBLISH_FENCE_ARG);
+    (void)cli_strip_flag_value(&argc, argv, CBM_INDEX_WORKER_RESIDENT_ARG);
     if (index_worker) {
         /* The graph lives on this process's heaps: SQLite gets heaps of its
          * own here, and only here (cbm_sqlite_dedicated_heap). */
@@ -1127,6 +1276,18 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
              * parent discard that response and falsely report exit_nonzero as
              * "crashed on a file". Fail only when the response transport itself
              * failed. Skip multi-GB teardown; the OS reclaims it at exit. */
+            if (cbm_index_worker_resident_dir() && ro && worker_response_written &&
+                !maintenance_cancelled) {
+                /* Resident: release this job's server and leases, mark it done,
+                 * then serve further jobs until idle. Never returns. */
+                (void)fflush(NULL);
+                free(result);
+                cbm_mcp_server_free(srv);
+                main_local_cli_mutation_release_all(&mutation);
+                free(heap_args);
+                main_resident_mark_done(ro);
+                main_resident_serve(project_locks, maintenance_context, &mutation);
+            }
             cbm_log_info("index.worker.fast_exit", "action", "_Exit");
             fflush(NULL);
             _Exit(worker_response_written ? 0 : SKIP_ONE);
@@ -3250,6 +3411,7 @@ int main(int argc, char **argv) {
                                           invocation.marker_file, invocation.quarantine_file,
                                           invocation.memory_budget_bytes);
         cbm_index_set_worker_publish_fence(invocation.publish_fence_file);
+        cbm_index_set_worker_resident_dir(invocation.resident_dir);
 #ifndef _WIN32
         /* Split into three ordered steps rather than one condition, because the
          * ORDER is load-bearing and the middle step only exists in test builds:

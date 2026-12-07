@@ -124,6 +124,7 @@ typedef struct {
     const char *quarantine_file;
     size_t memory_budget_bytes;
     const char *publish_fence_file;
+    const char *resident_dir; /* --index-worker-resident (opt-in), else NULL */
 } cbm_index_worker_invocation_t;
 
 typedef enum {
@@ -307,6 +308,55 @@ int cbm_index_spawn_worker_with_policy_log_cancel(
     cbm_index_worker_result_t *result);
 
 void cbm_index_worker_result_free(cbm_index_worker_result_t *result);
+
+/* ── Resident worker (opt-in, CBM_RESIDENT_WORKER=1) ──────────────────
+ *
+ * A resident worker is the SAME contained worker process (same argv grammar,
+ * Job Object / process group, quiet timeout, cancellation and fingerprint
+ * admission) that, after answering its first job, waits up to an idle window
+ * for further jobs instead of exiting. It is spawned with
+ * `--index-worker-resident <dir>`; every later job is handed over by the
+ * supervisor as `<dir>/job.json` (first line: response path; rest: args JSON),
+ * which the worker claims by renaming it to `<dir>/job.taken`. A finished job
+ * writes its response file, then `<response>.done`. The worker exits on its own
+ * after cbm_index_resident_idle_ms() without a job. Any process end is reported
+ * through the ordinary worker poll (crash/hang/cancel classification). See
+ * docs/perf/incremental-refresh.md "Round 6b". */
+#define CBM_INDEX_WORKER_RESIDENT_ARG "--index-worker-resident"
+#define CBM_INDEX_RESIDENT_JOB_FILE "job.json"
+#define CBM_INDEX_RESIDENT_TAKEN_FILE "job.taken"
+#define CBM_INDEX_RESIDENT_DONE_SUFFIX ".done"
+#define CBM_INDEX_RESIDENT_LOG_EVENT "index.worker.resident.job"
+
+/* True when CBM_RESIDENT_WORKER=1. Read per call; default off. */
+bool cbm_index_resident_enabled(void);
+/* Idle window shared by both sides (one decision): CBM_RESIDENT_WORKER_IDLE_S
+ * (default 120 s), clamped below half the worker quiet timeout so an idle
+ * resident can never be classified as a hang. */
+uint32_t cbm_index_resident_idle_ms(void);
+
+/* Worker side: the resident directory from argv (NULL when not resident). */
+void cbm_index_set_worker_resident_dir(const char *dir);
+const char *cbm_index_worker_resident_dir(void);
+
+/* Supervisor side. A resident is a worker handle with a job channel. Start
+ * spawns it with its first job; submit hands over the next job (only while
+ * idle). Poll reports one JOB terminal (the process may stay alive) or the
+ * process terminal; *not_taken_out is true when the process ended without
+ * claiming the submitted job (idle exit race): the caller must fall back to a
+ * fresh worker for that job. */
+int cbm_index_resident_start(const char *args_json, size_t memory_budget_bytes,
+                             cbm_proc_log_cb log_callback, void *log_context,
+                             cbm_index_worker_handle_t **handle_out);
+int cbm_index_resident_submit(cbm_index_worker_handle_t *handle, const char *args_json,
+                              cbm_proc_log_cb log_callback, void *log_context);
+cbm_index_worker_poll_t cbm_index_resident_poll(cbm_index_worker_handle_t *handle,
+                                                const cbm_index_worker_result_t **result_out,
+                                                bool *not_taken_out);
+/* Idle and its process still running (no job in flight, not terminal). */
+bool cbm_index_resident_idle_alive(cbm_index_worker_handle_t *handle);
+/* Cancel (if running), wait a bounded time for terminal, destroy. */
+void cbm_index_resident_retire(cbm_index_worker_handle_t *handle);
 
 #ifdef CBM_ENABLE_TEST_SEAMS
 typedef uint64_t (*cbm_index_supervisor_clock_fn)(void *context);
