@@ -23,6 +23,7 @@
 #ifdef _WIN32
 #include <io.h>
 #include <process.h>
+#include <windows.h>
 #define worker_close _close
 #define worker_getpid _getpid
 #else
@@ -173,6 +174,113 @@ void cbm_index_worker_log_begin(const char *args_json, const char *repo_path) {
 
 static bool worker_fingerprint_valid(const char *fingerprint);
 
+/* Cross-process build-fingerprint cache (WI-2225 task D).
+ * Hashing the ~300 MB executable costs ~1.7-2 s and every CLI call, daemon and
+ * index worker used to pay it. The digest is cached in one file under the
+ * cache dir, keyed by exe path + size + mtime (100 ns / ns resolution) + the
+ * file's creation/change time. A rebuilt or replaced binary changes that key
+ * and misses, so a stale digest is never served; any parse or stat failure
+ * falls back to the full hash. The cache is advisory: same-user write access
+ * to the cache dir already allows forging the daemon's own state. */
+#define FP_CACHE_FILE "build-fingerprint.cache"
+#define FP_CACHE_KEY_CAP 1024U
+
+static bool fp_cache_key(char *key, size_t cap) {
+    char self[CBM_SZ_4K] = {0};
+    if (!cbm_http_server_resolve_binary_path(NULL, self, sizeof(self)) || !self[0]) {
+        return false;
+    }
+#ifdef _WIN32
+    wchar_t wide[MAX_PATH * 4];
+    DWORD n = GetModuleFileNameW(NULL, wide, (DWORD)(sizeof(wide) / sizeof(wide[0])));
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (n == 0 || n >= sizeof(wide) / sizeof(wide[0]) ||
+        !GetFileAttributesExW(wide, GetFileExInfoStandard, &info)) {
+        return false;
+    }
+    unsigned long long mtime =
+        ((unsigned long long)info.ftLastWriteTime.dwHighDateTime << 32) |
+        info.ftLastWriteTime.dwLowDateTime;
+    unsigned long long ctime_ =
+        ((unsigned long long)info.ftCreationTime.dwHighDateTime << 32) |
+        info.ftCreationTime.dwLowDateTime;
+    unsigned long long size =
+        ((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    return snprintf(key, cap, "%llu|%llu|%llu|%s", size, mtime, ctime_, self) < (int)cap;
+#else
+    struct stat st;
+    if (stat(self, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+#if defined(__APPLE__)
+    long long mns = st.st_mtimespec.tv_nsec;
+    long long cns = st.st_ctimespec.tv_nsec;
+#else
+    long long mns = st.st_mtim.tv_nsec;
+    long long cns = st.st_ctim.tv_nsec;
+#endif
+    return snprintf(key, cap, "%llu|%lld.%09lld|%lld.%09lld|%llu|%s",
+                    (unsigned long long)st.st_size, (long long)st.st_mtime, mns,
+                    (long long)st.st_ctime, cns, (unsigned long long)st.st_ino, self) < (int)cap;
+#endif
+}
+
+static bool fp_cache_path(char *out, size_t cap) {
+    const char *dir = cbm_resolve_cache_dir();
+    return dir && dir[0] && snprintf(out, cap, "%s/%s", dir, FP_CACHE_FILE) < (int)cap;
+}
+
+static bool fp_cache_load(const char *key, char out[CBM_INDEX_WORKER_BUILD_FINGERPRINT_SIZE]) {
+    char path[CBM_SZ_4K];
+    if (!fp_cache_path(path, sizeof(path))) {
+        return false;
+    }
+    FILE *f = cbm_fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    char line[FP_CACHE_KEY_CAP + CBM_INDEX_WORKER_BUILD_FINGERPRINT_SIZE + 8];
+    bool ok = false;
+    if (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        /* "<64 hex>TAB<key>" */
+        if (len > CBM_INDEX_WORKER_BUILD_FINGERPRINT_LENGTH + 1 &&
+            line[CBM_INDEX_WORKER_BUILD_FINGERPRINT_LENGTH] == '\t' &&
+            strcmp(line + CBM_INDEX_WORKER_BUILD_FINGERPRINT_LENGTH + 1, key) == 0) {
+            char digest[CBM_INDEX_WORKER_BUILD_FINGERPRINT_SIZE];
+            memcpy(digest, line, CBM_INDEX_WORKER_BUILD_FINGERPRINT_LENGTH);
+            digest[CBM_INDEX_WORKER_BUILD_FINGERPRINT_LENGTH] = '\0';
+            if (worker_fingerprint_valid(digest)) {
+                memcpy(out, digest, sizeof(digest));
+                ok = true;
+            }
+        }
+    }
+    (void)fclose(f);
+    return ok;
+}
+
+static void fp_cache_store(const char *key, const char *digest) {
+    char path[CBM_SZ_4K];
+    char tmp[CBM_SZ_4K + 32];
+    if (!fp_cache_path(path, sizeof(path)) ||
+        snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)worker_getpid()) >= (int)sizeof(tmp)) {
+        return;
+    }
+    FILE *f = cbm_fopen(tmp, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fprintf(f, "%s\t%s\n", digest, key) > 0;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || cbm_rename_replace(tmp, path) != 0) {
+        (void)cbm_unlink(tmp);
+    }
+}
+
 bool cbm_index_supervisor_capture_build_fingerprint(void) {
     if (g_build_fingerprint_capture_attempted) {
         return g_build_fingerprint[0] != '\0';
@@ -196,8 +304,24 @@ bool cbm_index_supervisor_capture_build_fingerprint(void) {
     }
 #endif
     char captured[CBM_INDEX_WORKER_BUILD_FINGERPRINT_SIZE] = {0};
+    char key[FP_CACHE_KEY_CAP];
+    bool have_key = fp_cache_key(key, sizeof(key));
+    uint64_t start_ms = cbm_now_ms();
+    if (have_key && fp_cache_load(key, captured)) {
+        char ms[CBM_SZ_32];
+        (void)snprintf(ms, sizeof(ms), "%llu", (unsigned long long)(cbm_now_ms() - start_ms));
+        cbm_log_info("index.supervisor.build_fingerprint", "source", "cache", "ms", ms);
+        (void)snprintf(g_build_fingerprint, sizeof(g_build_fingerprint), "%s", captured);
+        return true;
+    }
     if (!cbm_daemon_runtime_process_build_fingerprint((uint64_t)worker_getpid(), captured)) {
         return false;
+    }
+    char ms[CBM_SZ_32];
+    (void)snprintf(ms, sizeof(ms), "%llu", (unsigned long long)(cbm_now_ms() - start_ms));
+    cbm_log_info("index.supervisor.build_fingerprint", "source", "hash", "ms", ms);
+    if (have_key) {
+        fp_cache_store(key, captured);
     }
     (void)snprintf(g_build_fingerprint, sizeof(g_build_fingerprint), "%s", captured);
     return true;
