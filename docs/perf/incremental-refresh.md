@@ -151,3 +151,66 @@ Findings:
   87 MB file; reproduce with several repeats before treating as code.
 - Remaining ceiling with current design: ~2.0 s; sub-second needs in-place
   delta (no clone/seal/rename/`writes`), resident worker, persisted corpus.
+
+## Round 6c: persisted semantic corpus (design; implementation not landed)
+
+Branch `incr-r6c`. Flag planned: `CBM_SEM_PERSIST_CORPUS=1` (read like
+`CBM_SEM_DELTA_FULL` via `cbm_safe_getenv`), default off. No code yet: the
+findings below change the brief's premise, so the design is fixed here first.
+
+Findings (src/semantic/semantic.c, src/pipeline/pass_semantic_edges.c,
+src/pipeline/pipeline_delta.c):
+
+1. IDF is not the only corpus-wide dependency. `cbm_sem_corpus_finalize`
+   builds each token's `enriched_vec` by a two-pass random-reflective-indexing
+   co-occurrence (`finalize_pass1`, `finalize_pass2`, blend, normalize) over
+   every document. Every function's `ri_code` (IDF-weighted sum of enriched
+   vectors, phase 4) and therefore its LSH signature depends on the whole
+   corpus to second order. "Recompute weights lazily from stored df counts"
+   gives exact TF-IDF terms but NOT exact `ri_code`/signatures; there is no
+   cheap exact incremental update of the enrichment.
+2. The delta route's corpus is a PROXY corpus. `cbm_delta_preseed` seeds
+   old functions as id/label/name/qn/file_path proxies with no project-wide
+   edges, so their tokens are name/qn/path only (no signature, `bt`, callers).
+   A corpus persisted by a FULL run therefore never equals what the flag-off
+   delta route computes, and reusing it cannot be "identical flag on vs off"
+   (it would be closer to a full rebuild, which is a different contract).
+3. Corpus tokens/IDF are already persisted per project (`token_vectors`,
+   phase 3c) and per-function int8 RI vectors (`node_vectors`, phase 4); the
+   missing pieces for reuse are tfidf terms, `ri_code` (512 B), signature
+   (8 B) and the per-document token hash.
+
+Decision: EXACT by validation (memo), not bounded staleness.
+- Persist, from whichever run computed them (full, moderate or delta route):
+  table `semantic_corpus_memo(project, version, params_hash, docset_hash,
+  func_count)` and `semantic_func_memo(project, ord, qn, doc_hash, sig,
+  ri_code BLOB, tfidf BLOB)`. `params_hash` covers SEM_LSH_BANDS/ROWS,
+  NUM_HYPERPLANES, CBM_SEM_DIM, CBM_RSQ_DIM, threshold, max_edges, mode and a
+  memo format version. Created lazily (`CREATE TABLE IF NOT EXISTS`) in the
+  semantic pass only.
+- Delta route with the flag: phases 1a/1b/2 as today (tokenize ~37 ms is the
+  validation cost), then hash each function's ordered token list; `docset_hash`
+  = hash over (qn, doc_hash) in canonical qn order. On a match with stored
+  `docset_hash` + `params_hash`: skip phase 3 (corpus, ~87 ms), phase 4 and
+  phase 5 signatures (~104 ms); load `ri_code`/tfidf/`sig` by `ord`, rebuild
+  buckets from signatures (phase5c, sequential, cheap), then R4a's
+  `phase6a_score_closure`. Bit-identical by construction (same inputs, same
+  order). Any mismatch, missing table, version/param/mode/threshold change:
+  run the current path unchanged and rewrite the memo.
+- Why not bounded staleness: it changes edges vs flag-off with no oracle to
+  bound the error (the enrichment is second order), and the brief requires
+  flag-off identity for the exact variant. Staleness remains the only way to
+  win when tokens DO change; record it as the follow-up, with a drift metric
+  (fraction of docs changed since the last exact rebuild) before adopting it.
+- Hit rate caveat: a hit needs every document unchanged. The profiled edit
+  (append a comment to `CruiseCameraConfig.as`, refreshed repeatedly) hits
+  after the first delta run on that file. A code edit that changes a
+  function's `bt`/signature tokens, or editing a different file (its funcs
+  become full-form, the previous file's become proxies), misses and pays
+  today's cost plus the memo write. Expected win on a hit: ~190 ms of the
+  ~327 ms bucket; still above 1 s overall without R6a/R5 work.
+
+Test plan: extend `pipeline_semantic_delta_closure_matches_full_scorer` with
+a third DB that runs the edit twice with the flag on (second run must log a
+memo hit) and compares SEMANTICALLY_RELATED rows to the flag-off DB with
+`sem_same_rows`. Suites: `pipeline`, `store_pragmas`.
