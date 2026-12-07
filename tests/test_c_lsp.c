@@ -15777,6 +15777,130 @@ TEST(clsp_angelscript_inherits_cpp_base_unqualified_call) {
     PASS();
 }
 
+/* `Class::Get().Method()` receiver typing. Runs `src` as AngelScript against the
+ * given defs and reports whether a call resolved to `want_callee`. */
+static bool clsp_as_get_receiver_resolves(const char *src, CBMLSPDef *defs, int ndefs,
+                                          const char *want_callee) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&arena, defs, ndefs);
+    CBMResolvedCallArray out = {0};
+    cbm_run_c_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.row",
+                                      /*cpp_mode=*/true, reg, NULL, NULL, 0, NULL, &out);
+    bool found = false;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *rc = &out.items[i];
+        if (rc->callee_qn && strcmp(rc->callee_qn, want_callee) == 0) {
+            found = true;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    return found;
+}
+
+/* Positive: a subsystem-derived class has the engine-synthesized static Get(). */
+TEST(clsp_angelscript_subsystem_get_receiver_typed) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UThemeSub",
+         .short_name = "UThemeSub",
+         .label = "Class",
+         .embedded_types = "UGameInstanceSubsystem",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UThemeSub.SetPreset",
+         .short_name = "SetPreset",
+         .label = "Method",
+         .receiver_type = "test.hdr.UThemeSub",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UThemeSub::Get().SetPreset(1); }\n";
+    ASSERT_TRUE(clsp_as_get_receiver_resolves(src, defs, 2, "test.hdr.UThemeSub.SetPreset"));
+    PASS();
+}
+
+/* Positive: an explicitly declared Get returning its own class types the receiver. */
+TEST(clsp_angelscript_declared_get_own_type_typed) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UPlain",
+         .short_name = "UPlain",
+         .label = "Class",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UPlain.Get",
+         .short_name = "Get",
+         .label = "Method",
+         .receiver_type = "test.hdr.UPlain",
+         .return_types = "test.hdr.UPlain",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UPlain.Poke",
+         .short_name = "Poke",
+         .label = "Method",
+         .receiver_type = "test.hdr.UPlain",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UPlain::Get().Poke(); }\n";
+    ASSERT_TRUE(clsp_as_get_receiver_resolves(src, defs, 3, "test.hdr.UPlain.Poke"));
+    PASS();
+}
+
+/* Negative: a declared Get returning ANOTHER type must not type the receiver as
+ * the class; the call resolves on the returned type only. */
+TEST(clsp_angelscript_declared_get_other_type_not_own) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UOwner",
+         .short_name = "UOwner",
+         .label = "Class",
+         .embedded_types = "UGameInstanceSubsystem",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UOwner.Get",
+         .short_name = "Get",
+         .label = "Method",
+         .receiver_type = "test.hdr.UOwner",
+         .return_types = "test.hdr.UOther",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UOwner.Poke",
+         .short_name = "Poke",
+         .label = "Method",
+         .receiver_type = "test.hdr.UOwner",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UOther",
+         .short_name = "UOther",
+         .label = "Class",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UOther.Poke",
+         .short_name = "Poke",
+         .label = "Method",
+         .receiver_type = "test.hdr.UOther",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UOwner::Get().Poke(); }\n";
+    ASSERT_FALSE(clsp_as_get_receiver_resolves(src, defs, 5, "test.hdr.UOwner.Poke"));
+    ASSERT_TRUE(clsp_as_get_receiver_resolves(src, defs, 5, "test.hdr.UOther.Poke"));
+    PASS();
+}
+
+/* Negative: no Get and no subsystem base: the receiver stays untyped. */
+TEST(clsp_angelscript_no_get_receiver_unresolved) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UNotSub",
+         .short_name = "UNotSub",
+         .label = "Class",
+         .embedded_types = "UObject",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UNotSub.Poke",
+         .short_name = "Poke",
+         .label = "Method",
+         .receiver_type = "test.hdr.UNotSub",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UNotSub::Get().Poke(); }\n";
+    ASSERT_FALSE(clsp_as_get_receiver_resolves(src, defs, 2, "test.hdr.UNotSub.Poke"));
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 /* C++ sibling guard: the same shared-registry read-only invariant for the
@@ -17234,6 +17358,10 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_tier2_shared_registry_readonly_c);
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
     RUN_TEST(clsp_angelscript_inherits_cpp_base_unqualified_call);
+    RUN_TEST(clsp_angelscript_subsystem_get_receiver_typed);
+    RUN_TEST(clsp_angelscript_declared_get_own_type_typed);
+    RUN_TEST(clsp_angelscript_declared_get_other_type_not_own);
+    RUN_TEST(clsp_angelscript_no_get_receiver_unresolved);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);

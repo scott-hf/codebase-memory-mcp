@@ -1848,6 +1848,77 @@ const CBMType *c_eval_expr_type(CLSPContext *ctx, TSNode node) {
     return c_eval_expr_type_node(ctx, node);
 }
 
+/* True when `name` is one of the engine subsystem base classes. */
+static bool c_is_engine_subsystem_base(const char *name) {
+    static const char *const bases[] = {"USubsystem",
+                                        "UGameInstanceSubsystem",
+                                        "UWorldSubsystem",
+                                        "ULocalPlayerSubsystem",
+                                        "UEngineSubsystem",
+                                        "UEditorSubsystem",
+                                        "UTickableWorldSubsystem",
+                                        NULL};
+    const char *dot = strrchr(name, '.');
+    const char *bare = dot ? dot + 1 : name;
+    for (int i = 0; bases[i]; i++) {
+        if (strcmp(bare, bases[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when the registered type derives (through embedded_types) from an engine
+ * subsystem base. Bounded depth; bare base spellings are resolved via the registry. */
+static bool c_derives_from_engine_subsystem(CLSPContext *ctx, const char *type_qn, int depth) {
+    if (!type_qn || depth > 8) {
+        return false;
+    }
+    if (c_is_engine_subsystem_base(type_qn)) {
+        return true;
+    }
+    const char *full_qn = c_resolve_scope_class_qn(ctx, type_qn);
+    const CBMRegisteredType *rt = full_qn ? cbm_registry_lookup_type(ctx->registry, full_qn) : NULL;
+    if (!rt || !rt->embedded_types) {
+        return false;
+    }
+    for (int i = 0; rt->embedded_types[i]; i++) {
+        if (c_derives_from_engine_subsystem(ctx, rt->embedded_types[i], depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `Class::Get()` is typed as Class only when the class itself has no declared Get
+ * (a declared one is typed from its own signature) and it derives from an engine
+ * subsystem base, for which the script binding synthesizes `static Class Get()`.
+ * Anything else stays untyped: no bare-name guessing. */
+static const CBMType *c_subsystem_static_get_type(CLSPContext *ctx, TSNode func_node,
+                                                  TSNode call_node) {
+    const CBMType *unknown = cbm_type_unknown();
+    if (strcmp(ts_node_type(func_node), "qualified_identifier") != 0) {
+        return unknown;
+    }
+    TSNode name_node = ts_node_child_by_field_name(func_node, "name", 4);
+    TSNode scope_node = ts_node_child_by_field_name(func_node, "scope", 5);
+    TSNode args = ts_node_child_by_field_name(call_node, "arguments", 9);
+    if (ts_node_is_null(name_node) || ts_node_is_null(scope_node) || ts_node_is_null(args) ||
+        ts_node_named_child_count(args) != 0) {
+        return unknown;
+    }
+    char *name = c_node_text(ctx, name_node);
+    char *scope = c_node_text(ctx, scope_node);
+    if (!name || !scope || strcmp(name, "Get") != 0) {
+        return unknown;
+    }
+    const char *qn = c_resolve_scope_class_qn(ctx, c_build_qn(ctx, scope));
+    if (!qn || c_lookup_member(ctx, qn, "Get") || !c_derives_from_engine_subsystem(ctx, qn, 0)) {
+        return unknown;
+    }
+    return cbm_type_named(ctx->arena, qn);
+}
+
 static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
 
@@ -2300,6 +2371,13 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                             return arg_type;
                     }
                 }
+            }
+        }
+
+        {
+            const CBMType *sub_t = c_subsystem_static_get_type(ctx, func_node, node);
+            if (!cbm_type_is_unknown(sub_t)) {
+                return sub_t;
             }
         }
 
