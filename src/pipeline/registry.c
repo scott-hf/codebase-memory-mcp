@@ -3688,6 +3688,16 @@ static bool reflected_qualifier_is_owner(const char *target_qn, const char *call
     return (size_t)(o_end - o_start) == qlen && strncmp(o_start, q_start, qlen) == 0;
 }
 
+CBMLanguage cbm_registry_veto_caller_lang(CBMLanguage lang, const char *rel_path) {
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_C) && rel_path) {
+        size_t n = strlen(rel_path);
+        if (n > 3 && strcmp(rel_path + n - 3, ".as") == 0) {
+            return CBM_LANG_ANGELSCRIPT;
+        }
+    }
+    return lang;
+}
+
 /* `callee_name` (NULL = unknown) is the spelling at the call site. A unique_name answer for an
  * AngelScript call onto a reflected C++ function stands only for a bare call: `PC.GetControlledPawn`
  * names a member of some receiver, and a lone project UFUNCTION of the same name is no evidence

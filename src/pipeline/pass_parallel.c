@@ -1852,8 +1852,9 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
             const char *def_rel = def->file_path ? def->file_path : rel;
             bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
                            cbm_registry_test_double_path(def_rel);
-            cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
-                                            def->label, lang, module_prefix_len, is_test);
+            cbm_registry_add_lang_in_module(
+                ctx->registry, def->name, def->qualified_name, def->label,
+                cbm_registry_veto_caller_lang(lang, def_rel), module_prefix_len, is_test);
             cbm_registry_mark_reflected(ctx->registry, def->qualified_name, def->decorators);
         }
         if (def->qn_sig_off) {
@@ -3980,7 +3981,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * AFTER the field-type hint so the hint may still re-pick a compatible
          * candidate first, and BEFORE the empty-resolution fallbacks below so a
          * vetoed call still reaches route/HTTP classification. */
-        if (cbm_registry_name_guess_vetoed_call(rc->registry, lang, &res, call->callee_name)) {
+        if (cbm_registry_name_guess_vetoed_call(
+                rc->registry, cbm_registry_veto_caller_lang(lang, rel), &res, call->callee_name)) {
             res = (cbm_resolution_t){0};
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,

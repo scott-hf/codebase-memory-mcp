@@ -412,6 +412,11 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
  * exception to receiver-less calls. The pipeline passes call->callee_name. */
 bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
                                          const cbm_resolution_t *res, const char *callee_name);
+/* The language the cross-language veto judges a file (a call's, and the registry entries its
+ * definitions register under) by. A project's extra_extensions may
+ * map `.as` to c++ (the grammar was once a C++ fork), which would hide the AngelScript -> C++
+ * rules; a `.as` path is AngelScript for the veto whatever the extraction language. */
+CBMLanguage cbm_registry_veto_caller_lang(CBMLanguage lang, const char *rel_path);
 
 /* UFUNCTION reflection marks: a C++ function whose declaration carries a UFUNCTION(...) decorator
  * is the only C++ an AngelScript caller can bind by name (cbm_registry_name_guess_vetoed lifts the

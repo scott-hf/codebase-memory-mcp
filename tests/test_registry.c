@@ -1576,6 +1576,13 @@ TEST(name_guess_as_binds_ufunction_only) {
         g.strategy = "unique_name";
         g.candidate_count = 1;
         ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "Lib.Spin"));
+        /* extra_extensions {".as": "c++"} makes the extraction language C++; the veto still
+         * judges a `.as` file as AngelScript, so the dotted unique_name guess stays vetoed */
+        CBMLanguage vl = cbm_registry_veto_caller_lang(CBM_LANG_CPP, "Script/Iso/Sight.as");
+        ASSERT_EQ(vl, CBM_LANG_ANGELSCRIPT);
+        ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, vl, &g, "Lib.Spin"));
+        ASSERT_EQ(cbm_registry_veto_caller_lang(CBM_LANG_CPP, "Source/Gun.cpp"), CBM_LANG_CPP);
+        ASSERT_EQ(cbm_registry_veto_caller_lang(CBM_LANG_PYTHON, "x.as"), CBM_LANG_PYTHON);
     }
     /* the out-of-line .cpp definition inherits the mark by Class.Method tail */
     ASSERT_TRUE(cbm_registry_is_reflected(r, "proj.Private.UGun.Fire"));
