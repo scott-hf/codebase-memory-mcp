@@ -176,6 +176,8 @@ typedef struct {
     int cap;
     CBMHashTable *seen_paths;
     cbm_pipeline_t *frozen; /* optional cooperative frozen checkpoint */
+    CBMHashTable *reuse;    /* rel_path -> baseline row (borrowed), or NULL */
+    int64_t reuse_before_ns;
 } semantic_manifest_builder_t;
 
 static int semantic_manifest_cmp(const void *a, const void *b) {
@@ -266,6 +268,58 @@ static int semantic_manifest_hash_file_ex(const char *abs_path, char out[CBM_SHA
 static int semantic_manifest_hash_file(const char *path, char out[CBM_SHA256_HEX_LEN + 1],
                                        int64_t *mtime, int64_t *size) {
     return semantic_manifest_hash_file_ex(path, out, mtime, size, NULL);
+}
+
+/* Slack below the baseline wall clock that a reused row's mtime must clear:
+ * covers coarse timestamp filesystems (FAT: 2 s) and the whole-second floor
+ * of the recorded clock. */
+#define CBM_MANIFEST_RACY_SLACK_NS INT64_C(3000000000)
+
+/* Racily-clean reuse (cbm_pipeline_set_manifest_reuse): copy the baseline
+ * row's digest when the file's stat equals the row's and its mtime predates
+ * the baseline walk by the slack. Every hash of the baseline happened after
+ * that walk began, so a later write would carry a later mtime; equal stat on
+ * an older mtime therefore proves the hashed bytes are still current. A
+ * recent mtime is ambiguous at timestamp granularity and is re-hashed. */
+static bool semantic_manifest_reuse_row(const CBMHashTable *reuse, int64_t before_ns,
+                                        const char *rel_path, const char *abs_path,
+                                        char out[CBM_SHA256_HEX_LEN + 1], int64_t *mtime_ns,
+                                        int64_t *size) {
+    if (!reuse || !rel_path || !abs_path) {
+        return false;
+    }
+    const cbm_file_hash_t *row = cbm_ht_get(reuse, rel_path);
+    if (!row || !row->sha256 || strlen(row->sha256) != CBM_SHA256_HEX_LEN || row->size < 0 ||
+        row->mtime_ns <= 0 || row->mtime_ns >= before_ns - CBM_MANIFEST_RACY_SLACK_NS) {
+        return false;
+    }
+    cbm_path_info_t info;
+    if (!semantic_manifest_regular(abs_path, &info) || info.size != row->size ||
+        info.mtime_ns != row->mtime_ns) {
+        return false;
+    }
+    memcpy(out, row->sha256, CBM_SHA256_HEX_LEN + 1);
+    *mtime_ns = info.mtime_ns;
+    *size = info.size;
+    return true;
+}
+
+static CBMHashTable *semantic_manifest_reuse_table(const cbm_pipeline_t *p, int64_t *before_ns) {
+    int count = 0;
+    const cbm_file_hash_t *rows = cbm_pipeline_manifest_reuse(p, &count, before_ns);
+    if (!rows || count <= 0) {
+        return NULL;
+    }
+    CBMHashTable *ht = cbm_ht_create((uint32_t)count * 2U);
+    if (!ht) {
+        return NULL; /* no reuse: every file is hashed */
+    }
+    for (int i = 0; i < count; i++) {
+        if (rows[i].rel_path && !semantic_manifest_is_virtual_path(rows[i].rel_path)) {
+            cbm_ht_set(ht, rows[i].rel_path, (void *)&rows[i]);
+        }
+    }
+    return ht;
 }
 
 static bool semantic_manifest_reserve(semantic_manifest_builder_t *builder) {
@@ -364,7 +418,9 @@ static int semantic_manifest_add(semantic_manifest_builder_t *builder, const cha
     char sha[CBM_SHA256_HEX_LEN + 1];
     int64_t mtime_ns = 0;
     int64_t size = 0;
-    if (semantic_manifest_hash_file_ex(abs_path, sha, &mtime_ns, &size, builder->frozen) != 0) {
+    if (!semantic_manifest_reuse_row(builder->reuse, builder->reuse_before_ns, rel_path, abs_path,
+                                     sha, &mtime_ns, &size) &&
+        semantic_manifest_hash_file_ex(abs_path, sha, &mtime_ns, &size, builder->frozen) != 0) {
         cbm_log_error("semantic_manifest.err", "path", abs_path);
         return CBM_NOT_FOUND;
     }
@@ -534,6 +590,8 @@ typedef struct {
     int64_t *mtimes;
     int64_t *sizes;
     int8_t *rcs;
+    const CBMHashTable *reuse;
+    int64_t reuse_before_ns;
 } manifest_hash_worker_t;
 
 static void *manifest_hash_worker(void *arg) {
@@ -541,6 +599,12 @@ static void *manifest_hash_worker(void *arg) {
     for (int i = w->worker_id; i < w->file_count; i += w->worker_count) {
         if (!w->files[i].rel_path || !w->files[i].rel_path[0]) {
             w->rcs[i] = 1; /* assembly skips exactly as the serial path did */
+            continue;
+        }
+        if (semantic_manifest_reuse_row(w->reuse, w->reuse_before_ns, w->files[i].rel_path,
+                                        w->files[i].path, w->shas[i], &w->mtimes[i],
+                                        &w->sizes[i])) {
+            w->rcs[i] = 0;
             continue;
         }
         w->rcs[i] = semantic_manifest_hash_file(w->files[i].path, w->shas[i], &w->mtimes[i],
@@ -574,6 +638,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
     if (!builder.seen_paths) {
         return CBM_NOT_FOUND;
     }
+    builder.reuse = semantic_manifest_reuse_table(p, &builder.reuse_before_ns);
     int rc = 0;
     char git_digest[CBM_SHA256_HEX_LEN + 1];
     char absent_config_digest[CBM_SHA256_HEX_LEN + 1];
@@ -617,7 +682,9 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                                                       .shas = shas,
                                                       .mtimes = mtimes,
                                                       .sizes = sizes,
-                                                      .rcs = rcs};
+                                                      .rcs = rcs,
+                                                      .reuse = builder.reuse,
+                                                      .reuse_before_ns = builder.reuse_before_ns};
                 if (cbm_thread_create(&threads[w], 0, manifest_hash_worker, &workers[w]) != 0) {
                     break;
                 }
@@ -634,7 +701,9 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                                                       .shas = shas,
                                                       .mtimes = mtimes,
                                                       .sizes = sizes,
-                                                      .rcs = rcs};
+                                                      .rcs = rcs,
+                                                      .reuse = builder.reuse,
+                                                      .reuse_before_ns = builder.reuse_before_ns};
                 (void)manifest_hash_worker(&workers[w]);
             }
             for (int w = 0; w < spawned; w++) {
@@ -696,6 +765,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
             cbm_path_alias_collection_free(aliases);
         }
     }
+    cbm_ht_free(builder.reuse); /* keys borrowed from the baseline rows */
     if (rc != 0) {
         cbm_ht_free(builder.seen_paths);
         cbm_pipeline_free_semantic_manifest(builder.items, builder.count);

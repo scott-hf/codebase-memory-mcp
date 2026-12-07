@@ -211,6 +211,11 @@ struct cbm_pipeline {
     char *db_path;
     char *project_name;
     cbm_git_context_t git_ctx;
+    /* Borrowed baseline manifest for the pre-publish race check: rows whose
+     * stat is unchanged and older than reuse_before_ns keep their digest. */
+    const cbm_file_hash_t *manifest_reuse;
+    int manifest_reuse_count;
+    int64_t manifest_reuse_before_ns;
     char *branch_qn;
     cbm_index_mode_t requested_mode;
     cbm_index_mode_t mode;
@@ -910,6 +915,23 @@ cbm_pipeline_t *cbm_pipeline_new(const char *repo_path, const char *db_path,
     p->cancelled = &p->cancelled_storage;
 
     return p;
+}
+
+void cbm_pipeline_set_manifest_reuse(cbm_pipeline_t *p, const cbm_file_hash_t *rows, int count,
+                                     int64_t taken_wall_ns) {
+    if (!p) {
+        return;
+    }
+    p->manifest_reuse = rows && count > 0 ? rows : NULL;
+    p->manifest_reuse_count = rows && count > 0 ? count : 0;
+    p->manifest_reuse_before_ns = taken_wall_ns;
+}
+
+const cbm_file_hash_t *cbm_pipeline_manifest_reuse(const cbm_pipeline_t *p, int *count,
+                                                   int64_t *taken_wall_ns) {
+    *count = p ? p->manifest_reuse_count : 0;
+    *taken_wall_ns = p ? p->manifest_reuse_before_ns : 0;
+    return p ? p->manifest_reuse : NULL;
 }
 
 static int pipeline_refresh_git_context(cbm_pipeline_t *p) {
@@ -4480,7 +4502,9 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     cbm_set_user_lang_config(p->userconfig);
     CBM_PROF_END("pipeline", "0_userconfig_load", t_userconfig);
 
-    /* Phase 1: Discover files */
+    /* Phase 1: Discover files. The wall clock before the walk bounds every
+     * baseline hash from below (manifest reuse, racily-clean rule). */
+    int64_t baseline_wall_ns = (int64_t)time(NULL) * INT64_C(1000000000);
     cbm_log_debug("pipeline.setup", "step", "discover");
     CBM_PROF_START(t_discover);
     p->resource_violation = (cbm_index_resource_violation_t){0};
@@ -4522,25 +4546,6 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
-    /* Snapshot every semantic input once before routing/extraction. The same
-     * bytes drive exact no-op comparison and are checked against a fresh
-     * rediscovery immediately before any replacement is published. */
-    rc = p->frozen ? cbm_pipeline_build_frozen_manifest(p, files, file_count, p->excluded_dirs,
-                                                        p->excluded_count, &baseline_manifest,
-                                                        &baseline_count)
-         : mode_promoted
-             ? cbm_pipeline_build_fresh_semantic_manifest(p, p->project_name, &baseline_manifest,
-                                                          &baseline_count)
-             : cbm_pipeline_build_semantic_manifest(p, p->project_name, p->repo_path, files,
-                                                    file_count, p->excluded_dirs, p->excluded_count,
-                                                    &p->git_ctx, p->userconfig, &baseline_manifest,
-                                                    &baseline_count);
-    if (rc != 0) {
-        rc = rc == CBM_DISCOVER_LIMIT_EXCEEDED ? CBM_PIPELINE_RESOURCE_LIMIT
-                                               : CBM_PIPELINE_ABORT_PRESERVE_DB;
-        goto cleanup;
-    }
-
     /* A requested mode below the stored coverage runs at the stored effective
      * mode. Rediscover at that mode BEFORE routing so a manifest delta can take
      * incremental closure repair (the file list matches the effective-mode
@@ -4576,6 +4581,30 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
             rc = rc == CBM_DISCOVER_LIMIT_EXCEEDED ? CBM_PIPELINE_RESOURCE_LIMIT : CBM_NOT_FOUND;
             goto cleanup;
         }
+    }
+
+    /* Snapshot every semantic input once before routing/extraction. The same
+     * bytes drive exact no-op comparison and are checked against a fresh
+     * rediscovery immediately before any replacement is published. Built from
+     * THIS run's discovery (effective mode after a promotion), git context and
+     * userconfig, all refreshed above: a promoted run used to rediscover,
+     * re-resolve git and reload userconfig inside a fresh-manifest build and
+     * then rediscover again for routing -- one walk now serves both. */
+    rc = p->frozen ? cbm_pipeline_build_frozen_manifest(p, files, file_count, p->excluded_dirs,
+                                                        p->excluded_count, &baseline_manifest,
+                                                        &baseline_count)
+                   : cbm_pipeline_build_semantic_manifest(
+                         p, p->project_name, p->repo_path, files, file_count, p->excluded_dirs,
+                         p->excluded_count, &p->git_ctx, p->userconfig, &baseline_manifest,
+                         &baseline_count);
+    if (rc != 0) {
+        rc = rc == CBM_DISCOVER_LIMIT_EXCEEDED ? CBM_PIPELINE_RESOURCE_LIMIT
+                                               : CBM_PIPELINE_ABORT_PRESERVE_DB;
+        goto cleanup;
+    }
+    if (!p->frozen) {
+        /* The pre-publish race check re-hashes only files whose stat moved. */
+        cbm_pipeline_set_manifest_reuse(p, baseline_manifest, baseline_count, baseline_wall_ns);
     }
 
     /* Check for existing DB → try incremental or delete for reindex */
@@ -4659,6 +4688,7 @@ cleanup:
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
     cbm_discover_free(files, file_count);
+    cbm_pipeline_set_manifest_reuse(p, NULL, 0, 0);
     if (p->frozen) {
         p->frozen->baseline = baseline_manifest;
         p->frozen->baseline_count = baseline_count;

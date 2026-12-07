@@ -1790,6 +1790,16 @@ bool cbm_pipeline_manifest_adopt_source_drift(const cbm_file_hash_t *baseline, i
 /* Log the first row on which two manifests differ (diagnostic for aborts). */
 void cbm_pipeline_log_manifest_diff(const cbm_file_hash_t *baseline, int baseline_count,
                                     const cbm_file_hash_t *fresh, int fresh_count);
+/* Pre-publish manifest reuse (run-scoped, borrowed). A fresh manifest built
+ * while set copies a row's digest instead of re-reading the file when its
+ * size and mtime equal the row's AND the mtime is older than taken_wall_ns
+ * minus CBM_MANIFEST_RACY_SLACK_NS (git's racily-clean rule): an edit after
+ * the baseline hash cannot carry an mtime that old, so equal stat proves equal
+ * bytes. Anything ambiguous is hashed. Cleared (NULL) before the rows die. */
+void cbm_pipeline_set_manifest_reuse(cbm_pipeline_t *p, const cbm_file_hash_t *rows, int count,
+                                     int64_t taken_wall_ns);
+const cbm_file_hash_t *cbm_pipeline_manifest_reuse(const cbm_pipeline_t *p, int *count,
+                                                   int64_t *taken_wall_ns);
 /* Re-run discovery and hash its exact semantic inputs. Used at the publication
  * boundary so late additions/deletions cannot escape a frozen file list. */
 int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *project,

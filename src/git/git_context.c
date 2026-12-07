@@ -540,6 +540,91 @@ static bool git_path_may_be_in_repo(const char *path) {
     }
 }
 
+/* One `git rev-parse` answering the six single-value queries the legacy path
+ * spawns separately (show-toplevel, git-dir, git-common-dir, HEAD sha, short
+ * branch, absolute common dir). Each spawn costs ~100 ms on Windows and a run
+ * resolves the context more than once, so this collapses 6 spawns into 1.
+ * `--abbrev-ref=loose` is the same non-strict shortening `symbolic-ref
+ * --short` uses, and prints "HEAD" when detached. Any deviation -- a non-zero
+ * exit (unborn branch, ambiguous HEAD path), a missing line, a git too old for
+ * --path-format (it echoes the flag) -- returns false with `out` untouched so
+ * the caller takes the legacy one-query-per-spawn path unchanged. */
+enum { GIT_COMBINED_LINES = 6 };
+static bool git_resolve_combined(const char *path, cbm_git_context_t *out) {
+    if (!git_validate_repo_path(path)) {
+        return false;
+    }
+    char cmd[GIT_CMD_MAX];
+#ifdef _WIN32
+    const char *null_dev = "NUL";
+#else
+    const char *null_dev = "/dev/null";
+#endif
+    int n = snprintf(cmd, sizeof(cmd),
+                     "git -C \"%s\" rev-parse --show-toplevel --git-dir --git-common-dir HEAD"
+                     " --abbrev-ref=loose HEAD --path-format=absolute --git-common-dir 2>%s",
+                     path, null_dev);
+    if (n < 0 || n >= (int)sizeof(cmd)) {
+        return false;
+    }
+    cbm_log_debug("git.capture", "stage", "spawn", "args", "rev-parse combined");
+    FILE *fp = cbm_popen_git(cmd);
+    if (!fp) {
+        return false;
+    }
+    /* Heap, not stack: seven 4 KB line buffers. */
+    char(*lines)[GIT_OUTPUT_MAX] = malloc((size_t)(GIT_COMBINED_LINES + 1) * GIT_OUTPUT_MAX);
+    if (!lines) {
+        cbm_pclose(fp);
+        return false;
+    }
+    char *extra = lines[GIT_COMBINED_LINES];
+    int got = 0;
+    while (got < GIT_COMBINED_LINES && fgets(lines[got], (int)sizeof(lines[got]), fp)) {
+        trim_newlines(lines[got]);
+        got++;
+    }
+    bool surplus = fgets(extra, GIT_OUTPUT_MAX, fp) != NULL;
+    while (surplus && fgets(extra, GIT_OUTPUT_MAX, fp)) {
+        /* drain so pclose does not block on a full pipe */
+    }
+    int rc = cbm_pclose(fp);
+    cbm_log_debug("git.capture", "stage", "done", "args", "rev-parse combined");
+    bool ok = rc == 0 && got == GIT_COMBINED_LINES && !surplus;
+    for (int i = 0; ok && i < GIT_COMBINED_LINES; i++) {
+        ok = lines[i][0] && lines[i][0] != '-'; /* empty answer or an echoed unknown flag */
+    }
+    if (!ok) {
+        free(lines);
+        return false;
+    }
+    bool detached = strcmp(lines[4], "HEAD") == 0;
+    cbm_git_context_t tmp = {0};
+    tmp.worktree_root = git_strdup(lines[0]);
+    tmp.git_dir = git_strdup(lines[1]);
+    tmp.git_common_dir = git_strdup(lines[2]);
+    tmp.head_sha = git_strdup(lines[3]);
+    tmp.branch = git_strdup(detached ? "DETACHED" : lines[4]);
+    tmp.canonical_root = derive_canonical_root(path, lines[0], lines[2], lines[5]);
+    tmp.branch_slug = slug_from_branch(tmp.branch, detached);
+    free(lines);
+    if (!tmp.worktree_root || !tmp.git_dir || !tmp.git_common_dir || !tmp.head_sha ||
+        !tmp.branch || !tmp.canonical_root || !tmp.branch_slug) {
+        cbm_git_context_free(&tmp);
+        return false;
+    }
+    out->worktree_root = tmp.worktree_root;
+    out->git_dir = tmp.git_dir;
+    out->git_common_dir = tmp.git_common_dir;
+    out->head_sha = tmp.head_sha;
+    out->branch = tmp.branch;
+    out->canonical_root = tmp.canonical_root;
+    out->branch_slug = tmp.branch_slug;
+    out->is_detached = detached;
+    out->is_worktree = strcmp(out->git_dir, out->git_common_dir) != 0;
+    return true;
+}
+
 int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     if (!out) {
         return CBM_NOT_FOUND;
@@ -560,8 +645,15 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
         return 0;
     }
 
-    if (!git_path_may_be_in_repo(path) ||
-        git_capture(path, "rev-parse --show-toplevel", &out->worktree_root) != 0) {
+    if (!git_path_may_be_in_repo(path)) {
+        out->is_git = false;
+        return 0;
+    }
+    if (git_resolve_combined(path, out)) {
+        out->is_git = true;
+        goto merge_base;
+    }
+    if (git_capture(path, "rev-parse --show-toplevel", &out->worktree_root) != 0) {
         out->is_git = false;
         return 0;
     }
@@ -592,6 +684,7 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
         derive_canonical_root(path, out->worktree_root, out->git_common_dir, abs_common_dir);
     free(abs_common_dir);
     out->branch_slug = slug_from_branch(out->branch, out->is_detached);
+merge_base:
     if (git_capture(path, "merge-base HEAD @{upstream}", &out->base_sha) != 0) {
         out->base_sha = git_strdup("");
     }
