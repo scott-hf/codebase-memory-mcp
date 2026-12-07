@@ -484,3 +484,25 @@ refreshes with the flag on and checks spawn, reuse, two
 `resident_job_done`, `index.worker.resident.job seq=2`, no fallback, and that
 all three functions are in the graph. It then repeats with the flag off and
 checks that no resident mark appears. Passed on Windows.
+
+## Round 6 combined result (incr-integration 53803884, 2026-12-07)
+
+Edit wall time, ms, one-line `.as` edit, runs 2-5 (`fast`), then no-edit `fast`.
+Script: `docs/perf/incremental-profile.sh`, `full fast fast fast fast noop`, one daemon per config.
+Machine was not quiet (builds ran earlier; base ran first and was cold/noisy), so differences under ~500 ms are noise.
+
+| Config | run 2 | run 3 | run 4 | run 5 | noop |
+|---|---|---|---|---|---|
+| base (no flags) | 7058 | 5530 | 5684 | 14063 | 1048 |
+| `CBM_INCR_INPLACE=1` | 3121 | 3435 | 3156 | 2723 | 893 |
+| `CBM_RESIDENT_WORKER=1` | 3150 | 2308 | 2484 | 2905 | 605 |
+| `CBM_SEM_PERSIST_CORPUS=1` | 3104 | 2776 | 3091 | 2394 | 1307 |
+| all three | 2669 | 2320 | 4935 | 2168 | 654 |
+
+Findings:
+- The base row is not comparable: it ran first on a busy machine (earlier quiet-machine round 4 figure was ~2100). Repeat base on a quiet machine before claiming any flag gain.
+- No flag shows a gain larger than run-to-run noise (2.2-3.4 s everywhere). The remaining floor is the fixed process cost (~500 ms) plus semantic/preseed/publish buckets listed above; none of the three flags removes those on this repo.
+- The semantic memo only hits when no function tokens changed since the previous delta run, so repeated `// tfast<random>` comment edits can hit from run 3 on; effect ~190 ms at best (inside noise here).
+- Suites on this commit: `pipeline` 562 passed/1 skipped, `store_pragmas` 14, `importance` 13, `daemon_runtime` 50/1 skipped, `tests/test_resident_worker.py` pass.
+- Fixes found by the combined run: memo file now lives next to the live DB (staged runs wrote it next to the discarded stage file); in-place test uses a body-only edit (a new function name makes the planner decline closure repair by design).
+- All three flags default off.
