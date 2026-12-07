@@ -11611,6 +11611,37 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
 }
 
 // Extract methods inside a class body
+/* Emit a Method def for a UFUNCTION-marked C++ member prototype (a bodyless field_declaration or
+ * declaration whose declarator chain holds a function_declarator). True when it did. The name is
+ * the declarator of the function_declarator, which pointer/reference returns wrap. */
+static bool cpp_push_ufunction_prototype(CBMExtractCtx *ctx, TSNode node, TSNode class_node,
+                                         const char *class_qn, const CBMLangSpec *spec) {
+    const char *k = ts_node_type(node);
+    if (strcmp(k, "field_declaration") != 0 && strcmp(k, "declaration") != 0) {
+        return false;
+    }
+    if (!cpp_ufunction_decorator(ctx->arena, node, ctx->source)) {
+        return false;
+    }
+    TSNode proto_name = {0};
+    for (TSNode w = ts_node_child_by_field_name(node, TS_FIELD("declarator")); !ts_node_is_null(w);
+         w = ts_node_child_by_field_name(w, TS_FIELD("declarator"))) {
+        if (strcmp(ts_node_type(w), "function_declarator") == 0) {
+            proto_name = ts_node_child_by_field_name(w, TS_FIELD("declarator"));
+            break;
+        }
+    }
+    if (ts_node_is_null(proto_name)) {
+        return false;
+    }
+    char *pn = cbm_func_name_node_text(ctx->arena, proto_name, ctx->source, ctx->language);
+    if (!pn || !pn[0] || strcmp(pn, "UFUNCTION") == 0) {
+        return false;
+    }
+    push_method_def_named(ctx, node, class_node, class_qn, spec, pn);
+    return true;
+}
+
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
     TSNode body = find_class_member_body(class_node, ctx->language);
@@ -11689,6 +11720,25 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
                 continue;
             }
             method_node = inner;
+        }
+
+        /* C++ Unreal: a UFUNCTION-marked prototype (`UFUNCTION() void Fire();`) is the reflected
+         * declaration AngelScript binds to, and has no body. Prototypes are otherwise not defs;
+         * emit this one so the decorator has a node to land on. */
+        if (ctx->language == CBM_LANG_CPP) {
+            if (cpp_push_ufunction_prototype(ctx, method_node, class_node, class_qn, spec)) {
+                continue;
+            }
+            /* The grammar often wraps the first members after GENERATED_BODY() in one ERROR
+             * node; the prototypes inside it are still members. */
+            if (strcmp(ts_node_type(method_node), "ERROR") == 0) {
+                uint32_t nc = ts_node_named_child_count(method_node);
+                for (uint32_t ci = 0; ci < nc; ci++) {
+                    cpp_push_ufunction_prototype(ctx, ts_node_named_child(method_node, ci),
+                                                 class_node, class_qn, spec);
+                }
+                continue;
+            }
         }
 
         if (!cbm_kind_in_set(method_node, spec->function_node_types)) {

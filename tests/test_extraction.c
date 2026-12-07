@@ -500,6 +500,37 @@ TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546) {
     PASS();
 }
 
+/* A UFUNCTION-marked method prototype (the usual UE header shape) becomes a Method def carrying
+ * the decorator; an unmarked prototype stays no def. */
+TEST(extract_cpp_ufunction_prototype_defs) {
+    const char *src = "UCLASS()\n"
+                      "class UBar : public UObject {\n"
+                      "  GENERATED_BODY()\n"
+                      "public:\n"
+                      "  UFUNCTION(BlueprintCallable)\n"
+                      "  void Fire(int n);\n"
+                      "\n"
+                      "  UFUNCTION(BlueprintPure, Category = \"X\")\n"
+                      "  UObject* Make() const;\n"
+                      "\n"
+                      "  void Quiet(int n);\n"
+                      "};\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "Bar.h");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fire = splice_def(r, "Fire");
+    ASSERT_NOT_NULL(fire);
+    ASSERT_NOT_NULL(fire->decorators);
+    ASSERT_TRUE(strncmp(fire->decorators[0], "UFUNCTION(", 10) == 0);
+    ASSERT_STR_EQ(fire->label, "Method");
+    const CBMDefinition *mk = splice_def(r, "Make");
+    ASSERT_NOT_NULL(mk);
+    ASSERT_NOT_NULL(mk->decorators);
+    ASSERT_NULL(splice_def(r, "Quiet"));
+    ASSERT_NULL(splice_def(r, "UFUNCTION"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* C++ UFUNCTION(...) is a macro the grammar mis-parses; the macro text that ends the preceding
  * sibling is extracted as a decorator of the function declaration (same shape as the AS
  * ue_decorator), whatever error shape the grammar chose, and only for functions. */
@@ -17981,6 +18012,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_crlf_string_splice_keeps_later_functions_issue1546);
     RUN_TEST(extract_c_family_crlf_string_splice_parses_clean_issue1546);
     RUN_TEST(extract_cpp_ufunction_macro_decorators);
+    RUN_TEST(extract_cpp_ufunction_prototype_defs);
     RUN_TEST(extract_angelscript_decorators_default_event_optional_semicolon);
     RUN_TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546);
     RUN_TEST(macro_check_reads_no_source_for_regions_outside_functions_issue1735);

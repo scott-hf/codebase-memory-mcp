@@ -1527,7 +1527,7 @@ TEST(lang_resolution_compatible_families) {
 static cbm_resolution_t xl_resolve(const cbm_registry_t *r, CBMLanguage lang, const char *callee,
                                    const char *module_qn) {
     cbm_resolution_t res = cbm_registry_resolve(r, callee, module_qn, NULL, NULL, 0);
-    if (cbm_registry_name_guess_vetoed(r, lang, &res)) {
+    if (cbm_registry_name_guess_vetoed_call(r, lang, &res, callee)) {
         res = (cbm_resolution_t){0};
     }
     return res;
@@ -1558,6 +1558,14 @@ TEST(name_guess_as_binds_ufunction_only) {
     /* class-qualified static call picks the decorated one among two same-named methods */
     res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "UMyLib.Spin", "proj.as.row");
     ASSERT_STR_EQ(res.qualified_name, "proj.hdr.UMyLib.Spin");
+    /* a receiver call (`pc.Fire`) resolves unique_name but names a member of some other
+     * receiver: vetoed; the bare spelling above stays bound */
+    res = xl_resolve(r, CBM_LANG_ANGELSCRIPT, "pc.Fire", "proj.as.row");
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    /* the out-of-line .cpp definition inherits the mark by Class.Method tail */
+    ASSERT_TRUE(cbm_registry_is_reflected(r, "proj.Private.UGun.Fire"));
+    ASSERT_FALSE(cbm_registry_is_reflected(r, "proj.Private.UGun.Reload"));
+    ASSERT_FALSE(cbm_registry_is_reflected(r, "proj.Private.UOther.Fire"));
     /* a JS caller is unaffected by the AS exception */
     res = xl_resolve(r, CBM_LANG_JAVASCRIPT, "Fire", "proj.web.x");
     ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');

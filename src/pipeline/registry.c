@@ -2195,6 +2195,22 @@ void cbm_registry_set_swift_signature(cbm_registry_t *r, const char *qualified_n
     swift_index_overload(r, qualified_name, owned);
 }
 
+/* The `Class.Method` tail of a qualified name (the last two dot segments), or the whole name when
+ * it has fewer. */
+static const char *reflected_tail(const char *qn) {
+    const char *last = strrchr(qn, '.');
+    if (!last) {
+        return qn;
+    }
+    for (const char *p = last; p > qn;) {
+        p--;
+        if (*p == '.') {
+            return p + 1;
+        }
+    }
+    return qn;
+}
+
 /* Record `qualified_name` as UFUNCTION-reflected when its decorators carry a UFUNCTION(...) macro
  * (C++ only: the decorator text comes from extract_decorators' macro fallback). */
 void cbm_registry_mark_reflected(cbm_registry_t *r, const char *qualified_name,
@@ -2223,6 +2239,12 @@ void cbm_registry_mark_reflected(cbm_registry_t *r, const char *qualified_name,
         }
     }
     cbm_ht_set(r->reflected, owned, (void *)(uintptr_t)1);
+    /* The out-of-line .cpp definition is a different node with the same Class.Method tail and no
+     * decorator of its own: key the tail too (a suffix of the owned QN, so no extra allocation). */
+    const char *tail = reflected_tail(owned);
+    if (tail != owned) {
+        cbm_ht_set(r->reflected, tail, (void *)(uintptr_t)1);
+    }
 }
 
 /* As cbm_registry_mark_reflected for a stored node: `properties_json` holds the decorators array
@@ -2236,7 +2258,11 @@ void cbm_registry_mark_reflected_json(cbm_registry_t *r, const char *qualified_n
 }
 
 bool cbm_registry_is_reflected(const cbm_registry_t *r, const char *qualified_name) {
-    return r && r->reflected && qualified_name && cbm_ht_get(r->reflected, qualified_name) != NULL;
+    if (!r || !r->reflected || !qualified_name) {
+        return false;
+    }
+    return cbm_ht_get(r->reflected, qualified_name) != NULL ||
+           cbm_ht_get(r->reflected, reflected_tail(qualified_name)) != NULL;
 }
 
 /* A generated member (a Java record's implicit accessor) is a definition the
@@ -3617,6 +3643,15 @@ static CBMLanguage registry_entry_language(const cbm_registry_t *r, const char *
  * candidates, language-blind. */
 bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_lang,
                                     const cbm_resolution_t *res) {
+    return cbm_registry_name_guess_vetoed_call(r, caller_lang, res, NULL);
+}
+
+/* `callee_name` (NULL = unknown) is the spelling at the call site. A unique_name answer for an
+ * AngelScript call onto a reflected C++ function stands only for a bare call: `PC.GetControlledPawn`
+ * names a member of some receiver, and a lone project UFUNCTION of the same name is no evidence
+ * that the receiver is that class. */
+bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
+                                         const cbm_resolution_t *res, const char *callee_name) {
     if (!r || !res || caller_lang < 0 || caller_lang >= CBM_LANG_COUNT || !res->qualified_name ||
         !res->qualified_name[0] || !res->strategy) {
         return false;
@@ -3641,7 +3676,8 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
         if ((target_lang == CBM_LANG_CPP || target_lang == CBM_LANG_C) &&
             cbm_registry_is_reflected(r, res->qualified_name) &&
             (strcmp(res->strategy, "qualified_suffix") == 0 ||
-             (strcmp(res->strategy, "unique_name") == 0 && res->candidate_count <= 1))) {
+             (strcmp(res->strategy, "unique_name") == 0 && res->candidate_count <= 1 &&
+              !(callee_name && (strchr(callee_name, '.') || strstr(callee_name, "::")))))) {
             return false;
         }
         return true;

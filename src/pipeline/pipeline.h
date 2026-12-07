@@ -408,6 +408,10 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
  * MUST apply it identically. Pure; unit-tested in test_registry.c. */
 bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_lang,
                                     const cbm_resolution_t *res);
+/* As above with the call-site spelling, which narrows the AngelScript -> reflected C++ unique_name
+ * exception to receiver-less calls. The pipeline passes call->callee_name. */
+bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
+                                         const cbm_resolution_t *res, const char *callee_name);
 
 /* UFUNCTION reflection marks: a C++ function whose declaration carries a UFUNCTION(...) decorator
  * is the only C++ an AngelScript caller can bind by name (cbm_registry_name_guess_vetoed lifts the
