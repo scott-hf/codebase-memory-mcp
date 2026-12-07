@@ -1684,6 +1684,13 @@ const char *cbm_pipeline_db_path(const cbm_pipeline_t *p) {
     return p ? p->db_path : NULL;
 }
 
+/* The destination database a run will publish to: the live path while a
+ * staged run has p->db_path pointing at its private stage. Sidecars that must
+ * outlive the stage (the R6c semantic corpus memo) are keyed on this. */
+const char *cbm_pipeline_live_db_path(const cbm_pipeline_t *p) {
+    return p ? (p->live_db_path ? p->live_db_path : p->db_path) : NULL;
+}
+
 const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeline_t *p) {
     return p && cbm_index_policy_discovery_enabled(&p->resource_policy) ? &p->resource_policy
                                                                         : NULL;

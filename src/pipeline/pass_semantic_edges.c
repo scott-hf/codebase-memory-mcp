@@ -3828,7 +3828,7 @@ static bool sem_memo_prepare(sem_memo_t *m, const cbm_pipeline_ctx_t *ctx,
     m->project = ctx->project_name ? ctx->project_name : "";
     m->params_hash = sem_memo_params_hash(cfg, ctx->mode);
     if (!sem_memo_hash_docs(m, node_ptrs, all_tokens, offsets, token_counts, func_count) ||
-        !sem_memo_open(m, cbm_pipeline_db_path(ctx->pipeline))) {
+        !sem_memo_open(m, cbm_pipeline_live_db_path(ctx->pipeline))) {
         cbm_log_info("pass.semantic.corpus_reuse", "hit", "0", "reason", "memo_unavailable");
         sem_memo_free(m);
         return false;

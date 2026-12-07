@@ -37064,12 +37064,27 @@ static void inplace_index_and_edit(const char *tmp, const char *db, bool inplace
 
     char path[512];
     snprintf(path, sizeof(path), "%s/User_config.go", tmp);
-    FILE *f = cbm_fopen(path, "a");
-    if (f) {
-        fputs("\n// edited in place\nfunc UserInplaceAdded(n int) int {\n"
-              "\treturn n + 1\n}\n",
-              f);
-        fclose(f);
+    /* A body-only edit (no added name: an added definition name declines the
+     * closure to a full rebuild, added_definition_names): ValidateUserConfig
+     * grows by one line. */
+    {
+        static const char old_body[] = "\treturn cfg != nil\n}\n";
+        static const char new_body[] = "\tok := cfg != nil\n\treturn ok\n}\n";
+        char text[4096];
+        size_t len = 0;
+        FILE *rf = cbm_fopen(path, "rb");
+        if (rf) {
+            len = fread(text, 1, sizeof(text) - 1, rf);
+            fclose(rf);
+        }
+        text[len] = '\0';
+        char *at = strstr(text, old_body);
+        if (at) {
+            char edited[4096];
+            snprintf(edited, sizeof(edited), "%.*s%s%s", (int)(at - text), text, new_body,
+                     at + sizeof(old_body) - 1);
+            th_write_file(path, edited);
+        }
     }
     if (inplace) {
         cbm_setenv("CBM_INCR_INPLACE", "1", 1);
@@ -37139,10 +37154,11 @@ TEST(pipeline_incremental_inplace_matches_staged) {
                               " JOIN nodes t ON t.id = e.target_id ORDER BY 1, 2, 3, 4",
                               &rows));
     ASSERT_GT(rows, 0);
-    /* The edit really landed: the added function is in the in-place graph. */
+    /* The edit really landed: the grown function spans 3 lines in the in-place
+     * graph (2 before the edit). */
     ASSERT_EQ(sqlite3_prepare_v2(b,
                                  "SELECT COUNT(*) FROM nodes WHERE qualified_name LIKE "
-                                 "'%UserInplaceAdded'",
+                                 "'%ValidateUserConfig' AND end_line - start_line = 3",
                                  -1, &st, NULL),
               SQLITE_OK);
     ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
