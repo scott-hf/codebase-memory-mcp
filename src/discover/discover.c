@@ -464,6 +464,12 @@ bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode) {
         return true;
     }
 
+    /* Transient ".ingest_stage_<tag>-<id>" dirs hold CSV/SQL scratch from
+     * external ingest tooling; never source. */
+    if (strncmp(dirname, ".ingest_stage_", sizeof(".ingest_stage_") - 1) == 0) {
+        return true;
+    }
+
     /* Fast discovery applies to both MODERATE and FAST — only FULL keeps everything. */
     if (mode != CBM_MODE_FULL) {
         if (str_in_list(dirname, FAST_SKIP_DIRS)) {

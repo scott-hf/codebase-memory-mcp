@@ -55,6 +55,11 @@ TEST(skip_git) {
     ASSERT_TRUE(cbm_should_skip_dir(".git", CBM_MODE_FULL));
     PASS();
 }
+TEST(skip_ingest_stage_dirs) {
+    ASSERT_TRUE(cbm_should_skip_dir(".ingest_stage_regpass-e4760f31", CBM_MODE_FULL));
+    ASSERT_FALSE(cbm_should_skip_dir(".ingest_stagex", CBM_MODE_FULL));
+    PASS();
+}
 TEST(skip_node_modules) {
     ASSERT_TRUE(cbm_should_skip_dir("node_modules", CBM_MODE_FULL));
     PASS();
@@ -2780,6 +2785,7 @@ SUITE(discover) {
     RUN_TEST(discover_prunes_the_cache_tree);
     /* Directory skip — always */
     RUN_TEST(skip_git);
+    RUN_TEST(skip_ingest_stage_dirs);
     RUN_TEST(skip_node_modules);
     RUN_TEST(skip_pycache);
     RUN_TEST(skip_venv);
