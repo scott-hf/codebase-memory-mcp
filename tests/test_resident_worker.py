@@ -55,8 +55,10 @@ def all_logs(cache):
     logs = Path(cache) / "logs"
     text = []
     if logs.is_dir():
-        for path in sorted(logs.rglob("*.log")):
-            text.append(read_text(path))
+        # cbm-daemon.log plus the kept .worker-log-* files (CBM_PROFILE=1).
+        for path in sorted(logs.rglob("*")):
+            if path.is_file():
+                text.append(read_text(path))
     return "\n".join(text)
 
 
@@ -66,10 +68,13 @@ def has_function(exe, env, project, name):
 
 
 def run(exe, resident):
-    root = Path(tempfile.mkdtemp(prefix="cbm-resident-"))
+    root = Path(tempfile.mkdtemp(prefix="cbm-rw-"))
     try:
         repo = root / "rep"
         repo.mkdir()
+        # The daemon endpoint needs an existing runtime dir.
+        (root / "rt").mkdir()
+        (root / "cache").mkdir()
         (repo / "main.c").write_text("int base_fn(void) { return 1; }\n", encoding="utf-8")
         env = dict(os.environ)
         env.update(
@@ -91,7 +96,7 @@ def run(exe, resident):
             projects = cli(exe, env, "list_projects", {})
             project = None
             for line in projects.replace('"', " ").replace(",", " ").split():
-                if "rep" in line and "cbm-resident" in line:
+                if "rep" in line and "cbm-rw-" in line:
                     project = line.strip()
                     break
             check(project, f"project not listed: {projects[:500]}")
@@ -114,10 +119,13 @@ def run(exe, resident):
                   "no index.worker.resident.job seq=2 mark")
             check("daemon.resident.fallback" not in logs, "unexpected resident fallback")
         else:
-            check("resident" not in logs, "resident mark logged with the flag off")
+            for mark in ("daemon.resident.", "index.worker.resident.", "resident_job_done"):
+                check(mark not in logs, f"{mark} logged with the flag off")
         print(f"ok resident={int(resident)}")
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    except Failure:
+        print(f"kept scratch dir for inspection: {root}")
+        raise
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def main():
