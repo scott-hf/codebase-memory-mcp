@@ -357,8 +357,11 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
  * (#1186). When its target has no graph node, it rules out every name-only
  * fallback: the method of a vendor class is not a same-named project method. */
 static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
+    /* lsp_builtin_receiver: the C-family LSP proved the receiver an engine
+     * container/value type the project does not define (TArray, FString, ...). */
     return resolved && resolved->strategy &&
-           strcmp(resolved->strategy, "php_external_receiver") == 0;
+           (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
+            strcmp(resolved->strategy, "lsp_builtin_receiver") == 0);
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no

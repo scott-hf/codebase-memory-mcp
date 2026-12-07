@@ -4757,6 +4757,32 @@ static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, cons
 
 static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node);
 
+/* An engine value/container type (Unreal TArray/TMap/TSet/TOptional, FString,
+ * FName, FText) that the project does not define itself. A member call on one
+ * has its target outside the graph: the name-only registry chain must not bind
+ * `Card.NeedValues.Num()` to the one project method that happens to be named
+ * `Num`. A project that does define the type resolves through the registry
+ * first, so this is reached only when the method lookup found nothing. */
+static bool c_is_unindexed_builtin_container(CLSPContext *ctx, const char *type_qn) {
+    static const char *const names[] = {"TArray", "TMap",   "TSet",  "TOptional",
+                                        "FString", "FName", "FText"};
+    if (!type_qn || cbm_registry_lookup_type(ctx->registry, type_qn)) {
+        return false;
+    }
+    const char *leaf = type_qn;
+    for (const char *p = type_qn; *p; p++) {
+        if (*p == '.' || *p == ':') {
+            leaf = p + 1;
+        }
+    }
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(leaf, names[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #define C_LSP_MAX_WALK_DEPTH 512
 
 /* Depth-guarded entry: the AST walk recurses per nesting level and crashed
@@ -4911,6 +4937,11 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                                                                      arg_text ? arg_text : "?",
                                                                      field_name),
                                                    "unknown_receiver_type");
+                        } else if (type_qn && c_is_unindexed_builtin_container(ctx, type_qn)) {
+                            /* Proven outside the project: rules out the name-only fallback. */
+                            c_emit_resolved_call_at(
+                                ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, field_name),
+                                "lsp_builtin_receiver", 0.95f, node);
                         } else if (type_qn) {
                             c_emit_unresolved_call(
                                 ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, field_name),

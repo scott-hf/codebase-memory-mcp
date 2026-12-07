@@ -15947,6 +15947,71 @@ TEST(clsp_angelscript_out_of_line_method_ambiguous_class) {
     PASS();
 }
 
+/* Row count by strategy / callee for a one-file AngelScript-style source. */
+static int clsp_as_rows(const char *src, CBMLSPDef *defs, int ndefs, const char *strategy,
+                        const char *callee_suffix) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&arena, defs, ndefs);
+    CBMResolvedCallArray out = {0};
+    cbm_run_c_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.row",
+                                      /*cpp_mode=*/true, reg, NULL, NULL, 0, NULL, &out);
+    int n = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *rc = &out.items[i];
+        if (rc->strategy && strcmp(rc->strategy, strategy) == 0 && rc->callee_qn) {
+            size_t cl = strlen(rc->callee_qn), sl = strlen(callee_suffix);
+            if (cl >= sl && strcmp(rc->callee_qn + cl - sl, callee_suffix) == 0) {
+                n++;
+            }
+        }
+    }
+    cbm_arena_destroy(&arena);
+    return n;
+}
+
+/* `Card.Vals.Num()` on a TArray field is proven outside the project: a
+ * lsp_builtin_receiver row (no graph target) stops the unique-name fallback
+ * from binding it to the project's own `Num`. */
+TEST(clsp_angelscript_tarray_num_is_builtin_receiver) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UJobs",
+         .short_name = "UJobs",
+         .label = "Class",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr.UJobs.Num",
+         .short_name = "Num",
+         .label = "Method",
+         .receiver_type = "test.hdr.UJobs",
+         .return_types = "int",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run(TArray<int> Vals) { Vals.Num(); }\n";
+    ASSERT_EQ(clsp_as_rows(src, defs, 2, "lsp_builtin_receiver", "TArray.Num"), 1);
+    PASS();
+}
+
+/* A receiver of the user's own class with its own Num still resolves to it,
+ * and gets no builtin row. */
+TEST(clsp_angelscript_user_class_num_unchanged) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.row.UJobs",
+         .short_name = "UJobs",
+         .label = "Class",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.row.UJobs.Num",
+         .short_name = "Num",
+         .label = "Method",
+         .receiver_type = "test.row.UJobs",
+         .return_types = "int",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run(UJobs Jobs) { Jobs.Num(); }\n";
+    ASSERT_EQ(clsp_as_rows(src, defs, 2, "lsp_type_dispatch", "test.row.UJobs.Num"), 1);
+    ASSERT_EQ(clsp_as_rows(src, defs, 2, "lsp_builtin_receiver", "UJobs.Num"), 0);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 /* C++ sibling guard: the same shared-registry read-only invariant for the
@@ -17410,6 +17475,8 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_angelscript_no_get_receiver_unresolved);
     RUN_TEST(clsp_angelscript_subsystem_get_out_of_line_method);
     RUN_TEST(clsp_angelscript_out_of_line_method_ambiguous_class);
+    RUN_TEST(clsp_angelscript_tarray_num_is_builtin_receiver);
+    RUN_TEST(clsp_angelscript_user_class_num_unchanged);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);
