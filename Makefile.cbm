@@ -1249,12 +1249,20 @@ $(BUILD_DIR)/test-runner-tsan-image-probe: $(IMAGE_PROBE_SRCS) $(MIMALLOC_OBJ_TS
 	$(CC) $(CFLAGS_TSAN) -Itests -o $@ $(IMAGE_PROBE_SRCS) $(MIMALLOC_OBJ_TSAN) $(TRE_OBJ_TSAN) \
 		$(LDFLAGS_TSAN)
 
-$(BUILD_DIR)/test-runner: $(ALL_TEST_SRCS) $(PROD_SRCS) $(EXTRACTION_SRCS) $(AC_LZ4_SRCS) $(ZSTD_SRCS) $(SQLITE_WRITER_SRC) $(OBJS_VENDORED_TEST) $(PROJECT_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/test-runner-image-probe
-	$(CC) $(CFLAGS_TEST) -Itests -Itests/repro -o $@ \
-		$(ALL_TEST_SRCS) $(PROD_SRCS) \
-		$(EXTRACTION_SRCS) $(AC_LZ4_SRCS) $(ZSTD_SRCS) $(SQLITE_WRITER_SRC) \
-		$(OBJS_VENDORED_TEST) \
-		$(LDFLAGS_TEST)
+# One object per source so `make -jN` compiles the ~470 sanitized translation
+# units in parallel (a single `$(CC) a.c b.c ...` invocation compiles them one
+# after another in one driver process, ~1.5 h serial). Same flags as before; an
+# object depends on its source and PROJECT_HDRS exactly as the runner did.
+TEST_RUNNER_SRCS = $(ALL_TEST_SRCS) $(PROD_SRCS) $(EXTRACTION_SRCS) $(AC_LZ4_SRCS) $(ZSTD_SRCS) $(SQLITE_WRITER_SRC)
+TEST_OBJ_DIR = $(BUILD_DIR)/tobj
+TEST_RUNNER_OBJS = $(patsubst %.c,$(TEST_OBJ_DIR)/%.o,$(TEST_RUNNER_SRCS))
+
+$(TEST_OBJ_DIR)/%.o: %.c $(PROJECT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_TEST) -Itests -Itests/repro -c -o $@ $<
+
+$(BUILD_DIR)/test-runner: $(TEST_RUNNER_OBJS) $(OBJS_VENDORED_TEST) | $(BUILD_DIR) $(BUILD_DIR)/test-runner-image-probe
+	$(CC) $(CFLAGS_TEST) -o $@ $(TEST_RUNNER_OBJS) $(OBJS_VENDORED_TEST) $(LDFLAGS_TEST)
 
 test: $(BUILD_DIR)/test-runner
 	cd "$(CURDIR)" && $(BUILD_DIR)/test-runner
