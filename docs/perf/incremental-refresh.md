@@ -113,3 +113,41 @@ floor unless the worker is kept resident or the delta is applied in the daemon.
 - Semantic delta result equals the previous delta pass, not a full rebuild
   (old functions scored from thin stand-in nodes; gap pre-dates this work).
 - Test builds: ASan test-runner compile is ~1.5 h serial; reuse it.
+
+## Round 4 result (2f0a4fe9, quiet machine, `docs/perf/incremental-profile.sh`)
+
+Suites: pipeline 561 passed 1 skipped (incl. new
+`pipeline_semantic_delta_closure_matches_full_scorer`), store_pragmas 14,
+importance 13, daemon_runtime 50 passed 1 skipped. c_lsp/extraction not run.
+
+Wall for one-line edit: 2075-2157 ms typical, one outlier 4108 ms. No-edit
+`fast`: 539 ms (was 925). Worker in-process time ~1.75 s of the ~2.1 s wall
+(~350 ms is CLI + daemon + spawn + reply).
+
+| Bucket (run 4, `fast`) | ms |
+|---|---|
+| pipeline.route -> clone -> purge -> preseed done | ~0 / 51 / 40 / 133 |
+| incr_semantic_edges (still whole-corpus; scoring cut only) | 327 |
+| delta patch | 64 |
+| complexity store (written=4 of 7218) | 51 |
+| importance store (written=6, symbols=38) | 138-150 (still slow: query plan not fixed) |
+| final manifest | 60 |
+| staging close | 5 (was ~300; WAL work moved into publish `writes`) |
+| **publish `writes` block** | **370-414 (outlier run: 1326)** |
+| coverage_replace | 11 (was 179) |
+| seal | 29-53 (outlier 206) |
+| publish total | 423-494 (outlier 1563) |
+
+Findings:
+- Coverage replace (-170) and seal (-100) are fixed. Staging close fell but the
+  deferred checkpoint reappears as publish `writes` (370-414 ms, spiky to 1.3 s):
+  the WAL recovery/copy of the staged DB into the live DB is now the biggest
+  single bucket. Next target: avoid it by applying the delta in place, or
+  checkpoint cheaply before close.
+- Importance store still ~140 ms for 6 written rows: the cost is in finding
+  candidates, not writing. Needs EXPLAIN QUERY PLAN on the temp-table scoring.
+- Semantic edges ~300 ms unchanged: corpus/LSH/tokenize over all functions.
+- Spiky outliers (publish 1.3 s, seal 206 ms) look like fs/AV stalls on the
+  87 MB file; reproduce with several repeats before treating as code.
+- Remaining ceiling with current design: ~2.0 s; sub-second needs in-place
+  delta (no clone/seal/rename/`writes`), resident worker, persisted corpus.
