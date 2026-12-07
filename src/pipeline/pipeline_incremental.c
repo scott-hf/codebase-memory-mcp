@@ -136,6 +136,63 @@ static const char *itoa_buf(int v) {
     return buf[idx];
 }
 
+/* r5: background flush of the freshly cloned stage. The clone leaves the
+ * whole 87 MB copy dirty in the OS cache; the first fsync of the stage (the
+ * reopen checkpoint in publish, then the seal) used to pay for writing all of
+ * it to disk: the 370-414 ms publish `writes` block, 1.3 s under I/O load.
+ * Flushing it on a side thread overlaps that cost with the delta's CPU work.
+ * Durability is unchanged: the seal still fsyncs under synchronous=FULL
+ * before the rename; this only makes that fsync find little left to write. */
+typedef struct {
+    cbm_thread_t thread;
+    char *path;
+    struct timespec t0;
+    int rc;
+    int elapsed_ms;
+    bool active;
+} stage_flush_t;
+
+static void *stage_flush_main(void *arg) {
+    stage_flush_t *f = (stage_flush_t *)arg;
+    struct timespec t0;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
+    f->rc = cbm_flush_file_path(f->path);
+    f->elapsed_ms = (int)elapsed_ms(t0);
+    return NULL;
+}
+
+static void stage_flush_start(stage_flush_t *f, const char *path) {
+    if (!path || getenv("CBM_STAGE_NO_BG_FLUSH")) {
+        return;
+    }
+    f->path = strdup(path);
+    if (!f->path) {
+        return;
+    }
+    cbm_clock_gettime(CLOCK_MONOTONIC, &f->t0);
+    if (cbm_thread_create(&f->thread, 0, stage_flush_main, f) != 0) {
+        free(f->path);
+        f->path = NULL;
+        return;
+    }
+    f->active = true;
+}
+
+static void stage_flush_join(stage_flush_t *f) {
+    if (!f->active) {
+        return;
+    }
+    struct timespec tw;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &tw);
+    (void)cbm_thread_join(&f->thread);
+    f->active = false;
+    cbm_log_info("delta.stage_flush", "rc", itoa_buf(f->rc), "flush_ms", itoa_buf(f->elapsed_ms),
+                 "wait_ms", itoa_buf((int)elapsed_ms(tw)), "since_clone_ms",
+                 itoa_buf((int)elapsed_ms(f->t0)));
+    free(f->path);
+    f->path = NULL;
+}
+
 /* #1300: the purge of stale per-file nodes can run for a long time on a large
  * persisted graph (reported: hundreds of files against ~268k stored hashes),
  * and it logged nothing between incremental.edge_snapshot and
@@ -4257,12 +4314,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
+    stage_flush_t stage_flush = {0};
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
         goto out;
     }
     cbm_log_info("delta.clone", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    stage_flush_start(&stage_flush, stage);
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     staging = cbm_store_open_path_sealed_clone(stage);
     if (!staging) {
@@ -4765,11 +4824,21 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        {
+            char walp[4096];
+            struct stat wst;
+            if (snprintf(walp, sizeof(walp), "%s-wal", stage) < (int)sizeof(walp) &&
+                stat(walp, &wst) == 0) {
+                cbm_log_info("delta.staging_wal", "bytes",
+                             itoa_buf((int)(wst.st_size > INT_MAX ? INT_MAX : wst.st_size)));
+            }
+        }
         /* r4b: the stage is private; publish reopens it (WAL recovery) and the
          * seal's TRUNCATE checkpoint under synchronous=FULL makes it durable.
          * A close checkpoint here copied the same WAL pages a second time.
          * Best-effort: on failure the close simply checkpoints as before. */
         (void)cbm_store_defer_close_checkpoint(staging);
+        stage_flush_join(&stage_flush);
         cbm_store_close(staging);
         staging = NULL;
         cbm_log_info("delta.staging_close", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
@@ -4781,6 +4850,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
+    stage_flush_join(&stage_flush); /* before any discard/unlink of the stage */
     if (staging) {
         cbm_store_close(staging);
     }

@@ -108,6 +108,10 @@ int cbm_rename_replace(const char *src, const char *dst);
  * database this way, so the clone fast path is the difference between
  * milliseconds and seconds there. */
 int cbm_clone_or_copy_file(const char *src, const char *dst);
+/* Flush an existing file's data to stable storage (FlushFileBuffers / fsync)
+ * through a fresh handle. Returns 0 on success. Safe to run while another
+ * handle writes the same file; it only forces what is already written. */
+int cbm_flush_file_path(const char *path);
 /* Move a regular file only when dst does not exist. Never overwrites dst.
  * Used for collision-safe evidence quarantine beside a database. */
 int cbm_rename_noreplace(const char *src, const char *dst);

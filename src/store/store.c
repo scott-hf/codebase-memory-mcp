@@ -2678,6 +2678,11 @@ int cbm_store_seal_for_atomic_publish(cbm_store_t *s) {
                  sqlite3_errstr(rc), log_frames, checkpointed_frames);
         return CBM_STORE_ERR;
     }
+    {
+        char lf[ST_BUF_64];
+        snprintf(lf, sizeof(lf), "%d", log_frames);
+        cbm_log_info("store.seal_checkpoint", "wal_frames", lf);
+    }
 
     /* PRAGMA journal_mode returns the mode SQLite actually entered. sqlite3_exec
      * would discard that result and could falsely report a successful seal. */

@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: prof.sh <exe> <outdir> [modes...]
 export PATH=/e/msys64/clang64/bin:/e/msys64/usr/bin:$PATH
-R=C:/Users/scott/AppData/Local/Temp/hf-scratch/r3
+R=${CBM_PROFILE_ROOT:-C:/Users/scott/AppData/Local/Temp/hf-scratch/timing}
 export CBM_CACHE_DIR=$R/cache CBM_RUNTIME_DIR=$R/rt CBM_PROFILE=1 CBM_LOG_TS=1
 F=$R/rep/Script/Cruise/Camera/CruiseCameraConfig.as
 E=$1; O=$2; shift 2

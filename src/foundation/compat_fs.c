@@ -1528,6 +1528,35 @@ static int stream_copy_file(const char *src, const char *dst) {
     return rc;
 }
 
+int cbm_flush_file_path(const char *path) {
+    if (!path) {
+        return CBM_NOT_FOUND;
+    }
+#if defined(_WIN32)
+    wchar_t *wpath = cbm_path_to_wide(path);
+    if (!wpath) {
+        return CBM_NOT_FOUND;
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return CBM_NOT_FOUND;
+    }
+    BOOL ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok ? 0 : CBM_NOT_FOUND;
+#else
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        return CBM_NOT_FOUND;
+    }
+    int rc = fsync(fd);
+    (void)close(fd);
+    return rc == 0 ? 0 : CBM_NOT_FOUND;
+#endif
+}
+
 int cbm_clone_or_copy_file(const char *src, const char *dst) {
     if (!src || !dst) {
         return CBM_NOT_FOUND;

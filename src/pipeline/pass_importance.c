@@ -590,8 +590,11 @@ int cbm_pipeline_importance_dirty_capture(cbm_store_t *store, const char *projec
                                  -1, &names, NULL) == SQLITE_OK &&
               sqlite3_prepare_v2(
                   db,
+                  /* CROSS JOIN pins the file's nodes outermost (r5): with no
+                   * sqlite_stat1 the planner otherwise scans every CALLS/USAGE/
+                   * TESTS edge of the project via idx_edges_type. */
                   "INSERT OR IGNORE INTO cbm_imp_dirty_ids SELECT e.target_id FROM nodes s"
-                  " JOIN edges e ON e.source_id = s.id"
+                  " CROSS JOIN edges e ON e.source_id = s.id"
                   " WHERE s.project = ?1 AND s.file_path = ?2 AND e.project = ?1"
                   " AND e.type IN ('CALLS','USAGE','TESTS')",
                   -1, &ids, NULL) == SQLITE_OK;
@@ -616,22 +619,31 @@ int cbm_pipeline_importance_dirty_capture(cbm_store_t *store, const char *projec
  * (new ids, dirty edge targets, dirty-name definitions via idx_nodes_name)
  * rather than an OR over a scan of every project node. The rescore lands in a
  * temp (memory) table first; the counter still reports rows RESCORED, the
- * same quantity the single-statement form reported. */
+ * same quantity the single-statement form reported.
+ *
+ * Plan pins (r5, EXPLAIN QUERY PLAN on the 13k-node scratch graph; the store
+ * keeps no sqlite_stat1, so every (project, x) index looks alike to the
+ * planner): COUNT(DISTINCT file_path) picked idx_nodes_file (project=?) for
+ * its ordering and scanned every project node per candidate; the new-id arm
+ * and the dirty-name join scanned whole project indexes too. INDEXED BY
+ * idx_nodes_name, `+project` (forces the rowid range) and CROSS JOIN (dirty
+ * names outermost) make the cost scale with the dirty set: 101 ms -> 2 ms. */
 static const char *const kImportanceDeltaScoreSQL =
     "INSERT INTO cbm_imp_new(id, props)"
     " SELECT n.id, cbm_imp_set(n.properties,"
     " cbm_imp_score(n.name, n.file_path,"
     "  (SELECT COUNT(*) FROM edges e WHERE e.project = ?1 AND e.target_id = n.id"
     "   AND e.type IN ('CALLS','USAGE')),"
-    "  (SELECT COUNT(DISTINCT n2.file_path) FROM nodes n2 WHERE n2.project = ?1"
-    "   AND n2.name = n.name),"
+    "  (SELECT COUNT(DISTINCT n2.file_path) FROM nodes n2 INDEXED BY idx_nodes_name"
+    "   WHERE n2.project = ?1 AND n2.name = n.name),"
     "  EXISTS(SELECT 1 FROM edges e WHERE e.project = ?1 AND e.target_id = n.id"
     "   AND e.type = 'TESTS')))"
     " FROM nodes n"
-    " WHERE n.id IN (SELECT id FROM nodes WHERE project = ?1 AND id > ?2"
+    " WHERE n.id IN (SELECT id FROM nodes WHERE +project = ?1 AND id > ?2"
     "                UNION SELECT id FROM cbm_imp_dirty_ids"
     "                UNION SELECT x.id FROM cbm_imp_dirty_names d"
-    "                  JOIN nodes x ON x.project = ?1 AND x.name = d.name)"
+    "                  CROSS JOIN nodes x INDEXED BY idx_nodes_name"
+    "                  ON x.project = ?1 AND x.name = d.name)"
     " AND n.project = ?1 AND n.label IN ('Function','Method','Class')";
 
 /* NULL props (non-object blob) leaves the row untouched, exactly as the old
@@ -664,7 +676,7 @@ int cbm_pipeline_importance_recompute_delta(cbm_store_t *store, const char *proj
     sqlite3_stmt *nm = NULL;
     ok = ok && sqlite3_prepare_v2(db,
                                   "INSERT OR IGNORE INTO cbm_imp_dirty_names SELECT name FROM nodes"
-                                  " WHERE project = ?1 AND id > ?2 AND name IS NOT NULL",
+                                  " WHERE +project = ?1 AND id > ?2 AND name IS NOT NULL",
                                   -1, &nm, NULL) == SQLITE_OK;
     if (ok) {
         sqlite3_bind_text(nm, 1, project, -1, SQLITE_TRANSIENT);

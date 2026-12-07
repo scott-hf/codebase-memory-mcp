@@ -29,7 +29,8 @@ this doc is the full cost picture so the next pass does not start from scratch.
 | Round 2 (file-copy staging, unsynced WAL switch) | 2800-3800 (no visible gain) |
 | Round 3 (no git spawn in non-git tree, monitor stop slices) | 2800-3300 measured pre-fix; fix gain est. 250-450, unconfirmed |
 | Round 4 (R4a/b/c merged, 2f0a4fe9) | see "Round 4 result" below |
-| No-edit `fast` call | ~925 |
+| Round 5 (importance plan pins, background stage flush; incr-r5) | 2200-2900 on a noisy machine; publish -150..-250, importance -140; see "Round 5 result" |
+| No-edit `fast` call | ~925 (R4: 539) |
 
 ## Bucket table (round 3 pre-fix, `fast`, 3015 ms wall)
 
@@ -99,11 +100,15 @@ floor unless the worker is kept resident or the delta is applied in the daemon.
    lazy needs on-demand DB lookups (resolution redesign).
 3. Fixed process cost ~500 ms: keep a resident worker / apply small deltas in
    the daemon process instead of spawning a worker + staging copy.
-4. Staging copy of an 87 MB db (~100 ms clone + seal 139): in-place delta in
-   the live WAL db under one transaction would drop clone, seal, rename.
+4. Staging copy of an 87 MB db (clone ~50, background flush 235-448 off the
+   critical path, publish open 110-190, seal ~30 after R5): in-place delta in
+   the live WAL db under one transaction would drop clone, flush, reopen
+   checkpoint, seal and rename.
 5. Coverage shadow rebuild still runs when zero failures (fingerprint key not
    stored in that case).
-6. Importance query plan not measured after R4b; check `written`/`symbols`.
+6. Importance: fixed in R5 (plan pins, 2-4 ms). Any new query on `nodes`/
+   `edges` must pin its plan or the store needs `ANALYZE` data: there is no
+   `sqlite_stat1`, so the planner guesses.
 
 ## Risks to remember
 
@@ -151,3 +156,43 @@ Findings:
   87 MB file; reproduce with several repeats before treating as code.
 - Remaining ceiling with current design: ~2.0 s; sub-second needs in-place
   delta (no clone/seal/rename/`writes`), resident worker, persisted corpus.
+
+## Round 5 result (incr-r5, `docs/perf/incremental-profile.sh`, runs 2-4 `fast`)
+
+Changes:
+- Importance (`pass_importance.c`): the store has no `sqlite_stat1`, so the
+  planner chose `idx_nodes_file` for `COUNT(DISTINCT file_path)` and scanned
+  whole-project index ranges; the dirty-capture join walked every
+  CALLS/USAGE/TESTS edge via `idx_edges_type`. Plans pinned with
+  `INDEXED BY idx_nodes_name`, `+project` and `CROSS JOIN` (dirty names
+  outermost). sqlite3 CLI on the real DB: 101 ms -> 2 ms.
+- Stage flush (`pipeline_incremental.c`, `compat_fs.c` `cbm_flush_file_path`):
+  the `writes` cost was not the WAL (10.6 MB) but the first fsync of the
+  CopyFileW clone, which left all 87 MB dirty in the OS cache. A side thread
+  flushes the clone right after `delta.clone`, overlapping the ~1.3 s of delta
+  CPU work; joined before staging close and on every exit path. Durability is
+  unchanged (seal still fsyncs under FULL before rename).
+  `CBM_STAGE_NO_BG_FLUSH=1` disables it (A/B in one binary).
+- Diagnostics: `publish.timing block=open` (the reopen + its PASSIVE checkpoint,
+  previously counted in `writes`), `delta.staging_wal bytes=`,
+  `delta.stage_flush rc flush_ms wait_ms since_clone_ms`,
+  `store.seal_checkpoint wal_frames=` (0: the reopen already checkpointed).
+- `incremental-profile.sh`: root overridable via `CBM_PROFILE_ROOT`.
+
+| Bucket | R4 | R5 no flush (A/B) | R5 |
+|---|---|---|---|
+| importance store (symbols=38, written=6) | 138-150 | 2-3 | 2-4 |
+| publish open (reopen + checkpoint) | in `writes` | 280-396 | 110-193 |
+| publish writes | 370-414 | 4 | 3-8 |
+| seal | 29-53 | 28-38 | 26-36 |
+| publish total | 423-494 | 343-471 | 176-315 (one 834) |
+| stage flush (side thread, wait_ms) | - | - | 235-448 (wait 0) |
+
+Wall (one-line edit) was 2.2-2.9 s with the flush and 2.2-2.7 s without on this
+run set; no-edit `fast` was 549-976 ms. The machine was not quiet (R4 measured
+2.1 s with the same script), so the ~250 ms bucket gain is not yet visible end
+to end. Repeat on a quiet machine before quoting a wall number.
+
+Left in publish `open`: ~110-190 ms of reopen + PASSIVE checkpoint of the
+10.6 MB WAL plus its fsync. Reusing the staging connection only moves that
+checkpoint into the seal; removing it needs the in-place delta (item 4).

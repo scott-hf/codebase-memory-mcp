@@ -3918,6 +3918,9 @@ static int publish_staged_impl(char *stage_path, const cbm_pipeline_generation_t
         free(stage_path);
         return CBM_PIPELINE_PERSIST_FAILED;
     }
+    cbm_log_info("publish.timing", "block", "open", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t_pub)));
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
     /* No synchronous=FULL for these writes (#1419): the stage is private until
      * the atomic rename and a crash discards it, so an fsync per WAL commit
      * protects nothing here. The store's NORMAL level is SQLite's
