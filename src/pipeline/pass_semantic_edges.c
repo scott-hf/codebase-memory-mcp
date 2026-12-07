@@ -1139,7 +1139,8 @@ static void pair_signals_line(FILE *f, const cbm_gbuf_t *gbuf, const cbm_sem_fun
 }
 
 static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_bufs, int worker_count,
-                               int *edge_counts, int max_edges, const cbm_sem_func_t *funcs) {
+                               int *edge_counts, int max_edges, const cbm_sem_func_t *funcs,
+                               int64_t insert_floor) {
     int total_pairs = 0;
     for (int w = 0; w < worker_count; w++) {
         total_pairs += worker_bufs[w].count;
@@ -1222,7 +1223,8 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         if (signals) {
             pair_signals_line(signals, gbuf, funcs, de, admitted[e]);
         }
-        if (!admitted[e]) {
+        if (!admitted[e] || (insert_floor > 0 && de->source_id <= insert_floor &&
+                             de->target_id <= insert_floor)) {
             continue;
         }
         /* p from the score as stored, so one shown score carries one p. */
@@ -1646,11 +1648,246 @@ static cbm_sem_corpus_t *run_corpus_phase(cbm_gbuf_t *gbuf, char **all_tokens,
     return corpus;
 }
 
+/* ── Phase 6a, closure-delta route: score only the pairs that can persist ──
+ *
+ * On the closure-delta route (persist_floor > 0) cbm_delta_patch writes an
+ * edge only when an endpoint is a node of a repaired file (id above the
+ * floor), so of every SEMANTICALLY_RELATED decision only those touching a
+ * "new" function reach the database. Scoring every pair of the project to
+ * decide them is the old cost; this computes the same decisions from a
+ * closure of the pair graph instead.
+ *
+ * Admission (cbm_sem_admit_best_first) admits a pair iff, at its rank, both
+ * endpoints are under max_edges. An endpoint e with fewer than max_edges
+ * eligible pairs in total can never be full, so its other pairs are
+ * irrelevant; one with max_edges or more ("binding") needs every one of its
+ * pairs decided correctly. So: every pair of a needed function is needed;
+ * both endpoints of a needed pair are expanded (all their pairs scored) to
+ * learn their totals; a binding endpoint becomes needed. At the fixpoint the
+ * admission run over the collected pairs decides every needed pair exactly
+ * as the full run does: relative (i, rank) order -- the admission tie-break
+ * -- is preserved by the subset, and a pair decided wrongly for lack of its
+ * dependencies only consumes budget at a non-binding endpoint, or at one no
+ * needed pair touches.
+ *
+ * Candidate lists are the full run's (score_collect_candidates per i, with
+ * its truncation and seen[] order); a pair (i, x) with i < x is found by
+ * collecting i's list for every bucket-mate i of x. */
+typedef struct {
+    score_ctx_t *sc;
+    score_seen_t *seen;
+    int **lists;    /* lazily collected candidate list per func */
+    int *list_n;    /* -1 = not collected */
+    int *eligible;  /* eligible (>= threshold) pairs found per func */
+    uint8_t *state; /* bit0 expanded, bit1 needed */
+    uint64_t *set;  /* open-addressed pair keys (i * func_count + j) + 1 */
+    size_t set_cap;
+    size_t set_n;
+    deferred_edge_buf_t *buf;
+    bool failed;
+} sem_closure_t;
+
+enum { SEM_CL_EXPANDED = 1, SEM_CL_NEEDED = 2 };
+
+static bool sem_closure_set_insert(sem_closure_t *cl, uint64_t key) {
+    if ((cl->set_n + 1) * 2 > cl->set_cap) {
+        size_t ncap = cl->set_cap ? cl->set_cap * 2 : CBM_SZ_4K;
+        uint64_t *ns = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ncap * sizeof(uint64_t));
+        if (!ns) {
+            cl->failed = true;
+            return false;
+        }
+        for (size_t k = 0; k < cl->set_cap; k++) {
+            if (cl->set[k]) {
+                size_t h = (size_t)XXH3_64bits(&cl->set[k], sizeof(uint64_t)) & (ncap - 1);
+                while (ns[h]) {
+                    h = (h + 1) & (ncap - 1);
+                }
+                ns[h] = cl->set[k];
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, cl->set);
+        cl->set = ns;
+        cl->set_cap = ncap;
+    }
+    key += 1;
+    size_t h = (size_t)XXH3_64bits(&key, sizeof(key)) & (cl->set_cap - 1);
+    while (cl->set[h]) {
+        if (cl->set[h] == key) {
+            return false;
+        }
+        h = (h + 1) & (cl->set_cap - 1);
+    }
+    cl->set[h] = key;
+    cl->set_n++;
+    return true;
+}
+
+static const int *sem_closure_list(sem_closure_t *cl, int i, int *n) {
+    if (cl->list_n[i] < 0) {
+        int tmp[SEM_MAX_CANDIDATES];
+        cl->seen->current = i + SKIP_ONE;
+        int cn = score_collect_candidates(cl->sc, i, cl->seen, tmp, SEM_MAX_CANDIDATES);
+        cl->lists[i] = cn > 0 ? cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)cn * sizeof(int)) : NULL;
+        if (cn > 0 && !cl->lists[i]) {
+            cl->failed = true;
+            cn = 0;
+        } else if (cn > 0) {
+            memcpy(cl->lists[i], tmp, (size_t)cn * sizeof(int));
+        }
+        cl->list_n[i] = cn;
+    }
+    *n = cl->list_n[i];
+    return cl->lists[i];
+}
+
+/* Score pair (i, j) at rank c once, exactly as score_worker would. */
+static void sem_closure_pair(sem_closure_t *cl, int i, int j, int c) {
+    uint64_t key = (uint64_t)i * (uint64_t)cl->sc->func_count + (uint64_t)j;
+    if (!sem_closure_set_insert(cl, key)) {
+        return;
+    }
+    int before = cl->buf->count;
+    score_try_emit(cl->sc, i, j, c, cl->buf);
+    if (cl->buf->count > before && !cl->buf->edges[before].below) {
+        cl->eligible[i]++;
+        cl->eligible[j]++;
+    }
+}
+
+/* Score every pair x takes part in: its own list, and each bucket-mate
+ * i < x whose list holds x. */
+static void sem_closure_expand(sem_closure_t *cl, int x) {
+    if (cl->state[x] & SEM_CL_EXPANDED) {
+        return;
+    }
+    cl->state[x] |= SEM_CL_EXPANDED;
+    int n = 0;
+    const int *own = sem_closure_list(cl, x, &n);
+    for (int c = 0; c < n; c++) {
+        sem_closure_pair(cl, x, own[c], c);
+    }
+    score_ctx_t *sc = cl->sc;
+    for (int b = 0; b < SEM_LSH_BANDS; b++) {
+        int shift = b * SEM_LSH_ROWS;
+        uint32_t band_val = (uint32_t)((sc->signatures[x] >> shift) &
+                                       ((PSE_ONE_ULL << SEM_LSH_ROWS) - PSE_ONE_ULL));
+        uint64_t bh = XXH3_64bits_withSeed(&band_val, sizeof(band_val), (uint64_t)b);
+        uint32_t bucket_idx = (uint32_t)(bh & SEM_BUCKET_MASK);
+        int bcount = sc->band_buckets[b][bucket_idx].count;
+        const int *bitems = sc->band_buckets[b][bucket_idx].items;
+        if (bcount > SEM_MAX_CANDIDATES) {
+            continue;
+        }
+        for (int k = 0; k < bcount; k++) {
+            int i = bitems[k];
+            if (i >= x) {
+                continue;
+            }
+            int ln = 0;
+            const int *li = sem_closure_list(cl, i, &ln);
+            for (int c = 0; c < ln; c++) {
+                if (li[c] == x) {
+                    sem_closure_pair(cl, i, x, c);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* Returns false when the closure could not be built (OOM): the caller then
+ * runs the full scorer, whose result it equals. */
+static bool phase6a_score_closure(score_ctx_t *sc, int64_t persist_floor, int max_edges,
+                                  deferred_edge_buf_t *out) {
+    int n = sc->func_count;
+    sem_closure_t cl = {.sc = sc, .buf = out};
+    cl.seen = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(score_seen_t));
+    cl.lists = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int *));
+    cl.list_n = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
+    cl.eligible = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(int));
+    cl.state = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)n * sizeof(uint8_t));
+    bool ok = cl.seen && cl.lists && cl.list_n && cl.eligible && cl.state;
+    if (ok) {
+        for (int f = 0; f < n; f++) {
+            cl.list_n[f] = -1;
+            if (sc->funcs[f].node_id > persist_floor) {
+                cl.state[f] |= SEM_CL_NEEDED;
+            }
+        }
+    }
+    int expanded = 0;
+    for (bool changed = ok; changed && !cl.failed;) {
+        changed = false;
+        for (int f = 0; f < n; f++) {
+            if ((cl.state[f] & SEM_CL_NEEDED) && !(cl.state[f] & SEM_CL_EXPANDED)) {
+                sem_closure_expand(&cl, f);
+                expanded++;
+                changed = true;
+            }
+        }
+        /* Endpoints of needed pairs: expand to learn their totals; a binding
+         * one needs all its pairs. out->edges may grow while expanding, so
+         * index it afresh each time. */
+        for (int e = 0; e < out->count && !cl.failed; e++) {
+            const deferred_edge_t *de = &out->edges[e];
+            int a = de->i;
+            int b = de->j;
+            if (de->below || !((cl.state[a] | cl.state[b]) & SEM_CL_NEEDED)) {
+                continue;
+            }
+            int ends[2] = {a, b};
+            for (int k = 0; k < 2; k++) {
+                int x = ends[k];
+                if (!(cl.state[x] & SEM_CL_EXPANDED)) {
+                    sem_closure_expand(&cl, x);
+                    expanded++;
+                    changed = true;
+                }
+                if (!(cl.state[x] & SEM_CL_NEEDED) && cl.eligible[x] >= max_edges) {
+                    cl.state[x] |= SEM_CL_NEEDED;
+                    changed = true;
+                }
+            }
+        }
+    }
+    ok = ok && !cl.failed;
+    if (cl.lists) {
+        for (int f = 0; f < n; f++) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.lists[f]);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.lists);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.list_n);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.eligible);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.state);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.seen);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, cl.set);
+    cbm_log_info("pass.semantic.delta_closure", "expanded", itoa_log(expanded), "pairs",
+                 itoa_log(out->count), "ok", ok ? "true" : "false");
+    return ok;
+}
+
+/* CBM_SEM_DELTA_FULL=1 forces the full scorer on the closure-delta route
+ * (the equivalence oracle); the pair dumps also need every pair. */
+static bool sem_delta_closure_enabled(int64_t persist_floor) {
+    char buf[CBM_SZ_1K];
+    if (persist_floor <= 0 || cbm_safe_getenv("CBM_SEM_DELTA_FULL", buf, sizeof(buf), NULL) ||
+        cbm_safe_getenv("CBM_SEM_PAIR_DUMP", buf, sizeof(buf), NULL) ||
+        cbm_safe_getenv("CBM_SEM_PAIR_SIGNALS", buf, sizeof(buf), NULL)) {
+        return false;
+    }
+    return true;
+}
+
 /* Phases 6a/6b bundled: parallel scoring + sequential merge of deferred
- * edges.  Returns the number of emitted edges. */
+ * edges.  Returns the number of emitted edges. persist_floor > 0 (the
+ * closure-delta route): only pairs touching a node above it can persist, so
+ * phase 6a scores their closure (phase6a_score_closure) and 6b inserts
+ * only those pairs. */
 static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *signatures,
                              sem_bucket_t **band_buckets, cbm_sem_config_t cfg, int func_count,
-                             int worker_count) {
+                             int worker_count, int64_t persist_floor) {
     int *edge_counts =
         cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)func_count) * (sizeof(int)));
     deferred_edge_buf_t *worker_bufs = cbm_calloc(
@@ -1681,13 +1918,35 @@ static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *
 
     CBM_PROF_START(t_phase6a);
     sem_state_dump(funcs, func_count);
-    phase6a_score_candidates(funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
-                             worker_bufs, func_count, worker_count);
+    /* Closure-decided pairs between two old functions may differ from the
+     * full run's; they never persist, so 6b leaves them out of the gbuf. */
+    int64_t insert_floor = 0;
+    if (sem_delta_closure_enabled(persist_floor)) {
+        score_ctx_t sc = {
+            .funcs = funcs,
+            .signatures = signatures,
+            .edge_counts = edge_counts,
+            .cfg = cfg,
+            .record_floor = record_floor,
+            .func_count = func_count,
+            .band_buckets = (void *)band_buckets,
+        };
+        if (phase6a_score_closure(&sc, persist_floor, cfg.max_edges, &worker_bufs[0])) {
+            insert_floor = persist_floor;
+        } else {
+            deferred_buf_free(&worker_bufs[0]);
+            deferred_buf_init(&worker_bufs[0]);
+        }
+    }
+    if (insert_floor == 0) {
+        phase6a_score_candidates(funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
+                                 worker_bufs, func_count, worker_count);
+    }
     CBM_PROF_END_N("semantic_edges", "6a_score_parallel", t_phase6a, func_count);
 
     CBM_PROF_START(t_phase6b);
-    int total =
-        phase6b_merge_edges(gbuf, worker_bufs, worker_count, edge_counts, cfg.max_edges, funcs);
+    int total = phase6b_merge_edges(gbuf, worker_bufs, worker_count, edge_counts, cfg.max_edges,
+                                    funcs, insert_floor);
     CBM_PROF_END_N("semantic_edges", "6b_edge_merge_seq", t_phase6b, total);
 
     cbm_free(CBM_MEM_CLASS_SEMANTIC, worker_bufs);
@@ -3193,6 +3452,13 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     if (doc_only && !cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
         return 0;
     }
+    /* Closure-delta route (floor > 0): the generation keeps the previous doc
+     * candidate rows in place (doc_candidates_in_place) and never publishes
+     * this run's, so a doc-only run has no output at all. */
+    if (doc_only && ctx->delta_new_id_floor > 0) {
+        cbm_log_info("pass.skip", "pass", "semantic_edges", "reason", "delta_doc_only");
+        return 0;
+    }
     cbm_log_info("pass.start", "pass", "semantic_edges", "doc_only", doc_only ? "true" : "false");
 
     cbm_gbuf_t *gbuf = ctx->gbuf;
@@ -3277,7 +3543,8 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
 
         /* Phase 6: Parallel scoring + sequential edge merge. */
         total_edges =
-            run_scoring_phase(gbuf, funcs, signatures, band_buckets, cfg, func_count, worker_count);
+            run_scoring_phase(gbuf, funcs, signatures, band_buckets, cfg, func_count, worker_count,
+                              ctx->delta_new_id_floor);
 
         sem_mem_mark("6_score");
     }

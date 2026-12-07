@@ -36853,6 +36853,108 @@ TEST(pipeline_semantic_pair_signals_never_change_the_graph) {
     PASS();
 }
 
+/* On the closure-delta route the semantic pass scores only the closure of
+ * pairs that touch a repaired function (phase6a_score_closure) instead of
+ * every pair of the project. The persisted graph must not be able to tell:
+ * the same repo, edited the same way, publishes the same SEMANTICALLY_RELATED
+ * rows as with CBM_SEM_DELTA_FULL=1 (the unrestricted scorer). A low
+ * threshold makes many pairs eligible, so the per-function budget
+ * (CBM_SEM_MAX_EDGES) binds and the closure has to follow it. */
+static void sem_delta_index_and_edit(const char *tmp, const char *db, bool full_scorer,
+                                     cbm_incremental_route_t *route) {
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (!p) {
+        return;
+    }
+    (void)cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/User_config.go", tmp);
+    write_sem_family(tmp, "User_config.go", "User");
+    FILE *f = cbm_fopen(path, "a");
+    if (f) {
+        fputs("\n// edited: same names, new bytes\n", f);
+        fclose(f);
+    }
+    if (full_scorer) {
+        cbm_setenv("CBM_SEM_DELTA_FULL", "1", 1);
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    if (p) {
+        (void)cbm_pipeline_run(p);
+        *route = cbm_pipeline_incremental_test_last_route();
+        cbm_pipeline_free(p);
+    }
+    cbm_unsetenv("CBM_SEM_DELTA_FULL");
+    /* Restore the pre-edit bytes for the next database. */
+    write_sem_family(tmp, "User_config.go", "User");
+}
+
+TEST(pipeline_semantic_delta_closure_matches_full_scorer) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_semdelta_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char *const subjects[] = {"User",  "Server", "Client", "Cache",
+                                           "Queue", "Mail",   "Token",  "Route"};
+    for (size_t i = 0; i < sizeof(subjects) / sizeof(subjects[0]); i++) {
+        char file[64];
+        snprintf(file, sizeof(file), "%s_config.go", subjects[i]);
+        write_sem_family(tmp, file, subjects[i]);
+    }
+    char db_full[512];
+    char db_closure[512];
+    snprintf(db_full, sizeof(db_full), "%s/full.db", tmp);
+    snprintf(db_closure, sizeof(db_closure), "%s/closure.db", tmp);
+
+    cbm_setenv("CBM_SEMANTIC_THRESHOLD", "0.05", 1);
+    cbm_incremental_route_t route_full = CBM_INCREMENTAL_ROUTE_NOOP;
+    cbm_incremental_route_t route_closure = CBM_INCREMENTAL_ROUTE_NOOP;
+    sem_delta_index_and_edit(tmp, db_full, true, &route_full);
+    sem_delta_index_and_edit(tmp, db_closure, false, &route_closure);
+    cbm_unsetenv("CBM_SEMANTIC_THRESHOLD");
+    cbm_pipeline_incremental_test_reset_faults();
+    /* Both must be the delta route, or this compares two full rebuilds. */
+    ASSERT_EQ(route_full, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(route_closure, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+
+    cbm_store_t *sf = cbm_store_open_path(db_full);
+    cbm_store_t *sc = cbm_store_open_path(db_closure);
+    ASSERT_NOT_NULL(sf);
+    ASSERT_NOT_NULL(sc);
+    sqlite3 *a = cbm_store_get_db(sf);
+    sqlite3 *b = cbm_store_get_db(sc);
+    int rows = 0;
+    ASSERT_TRUE(
+        sem_same_rows(a, b,
+                      "SELECT s.qualified_name, t.qualified_name, e.properties FROM edges e "
+                      "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                      "WHERE e.type = 'SEMANTICALLY_RELATED' ORDER BY 1, 2",
+                      &rows));
+    ASSERT_GT(rows, 0);
+    /* The edited file's functions must have edges, or the closure had
+     * nothing to decide. */
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(b,
+                                 "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                                 "JOIN nodes t ON t.id = e.target_id "
+                                 "WHERE e.type = 'SEMANTICALLY_RELATED' AND "
+                                 "(s.file_path LIKE '%User_config.go' OR "
+                                 "t.file_path LIKE '%User_config.go')",
+                                 -1, &st, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    int touching = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    ASSERT_GT(touching, 0);
+
+    cbm_store_close(sf);
+    cbm_store_close(sc);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* Every SEMANTICALLY_RELATED edge carries "p": the calibrated probability for
  * its score AS STORED (three decimals), so one shown score has one p. */
 TEST(pipeline_semantic_edges_carry_p) {
@@ -40782,6 +40884,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_semantic_edges_no_functions);
     RUN_TEST(pipeline_semantic_batched_matches_unbatched);
     RUN_TEST(pipeline_semantic_pair_signals_never_change_the_graph);
+    RUN_TEST(pipeline_semantic_delta_closure_matches_full_scorer);
     RUN_TEST(pipeline_semantic_edges_carry_p);
     RUN_TEST(pipeline_doc_candidates_published_and_kept_by_delta);
     RUN_TEST(pipeline_doc_candidates_off_stores_none_and_keeps_graph);
