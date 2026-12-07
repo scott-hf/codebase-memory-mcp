@@ -15901,6 +15901,52 @@ TEST(clsp_angelscript_no_get_receiver_unresolved) {
     PASS();
 }
 
+/* Out-of-line method in impl.cpp (receiver under the impl module) is reachable from
+ * a class registered under the header module, when the short name is unique. */
+TEST(clsp_angelscript_subsystem_get_out_of_line_method) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UThemeSub",
+         .short_name = "UThemeSub",
+         .label = "Class",
+         .embedded_types = "UGameInstanceSubsystem",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.impl.UThemeSub.SetPreset",
+         .short_name = "SetPreset",
+         .label = "Method",
+         .receiver_type = "test.impl.UThemeSub",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UThemeSub::Get().SetPreset(1); }\n";
+    ASSERT_TRUE(clsp_as_get_receiver_resolves(src, defs, 2, "test.impl.UThemeSub.SetPreset"));
+    PASS();
+}
+
+/* Two classes sharing a short name: the out-of-line method is not re-homed. */
+TEST(clsp_angelscript_out_of_line_method_ambiguous_class) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.hdr.UThemeSub",
+         .short_name = "UThemeSub",
+         .label = "Class",
+         .embedded_types = "UGameInstanceSubsystem",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.hdr2.UThemeSub",
+         .short_name = "UThemeSub",
+         .label = "Class",
+         .embedded_types = "UGameInstanceSubsystem",
+         .lang = CBM_LANG_CPP},
+        {.qualified_name = "test.impl.UThemeSub.SetPreset",
+         .short_name = "SetPreset",
+         .label = "Method",
+         .receiver_type = "test.impl.UThemeSub",
+         .return_types = "void",
+         .lang = CBM_LANG_CPP},
+    };
+    const char *src = "void Run() { UThemeSub::Get().SetPreset(1); }\n";
+    ASSERT_FALSE(clsp_as_get_receiver_resolves(src, defs, 3, "test.impl.UThemeSub.SetPreset"));
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 /* C++ sibling guard: the same shared-registry read-only invariant for the
@@ -17362,6 +17408,8 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_angelscript_declared_get_own_type_typed);
     RUN_TEST(clsp_angelscript_declared_get_other_type_not_own);
     RUN_TEST(clsp_angelscript_no_get_receiver_unresolved);
+    RUN_TEST(clsp_angelscript_subsystem_get_out_of_line_method);
+    RUN_TEST(clsp_angelscript_out_of_line_method_ambiguous_class);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);

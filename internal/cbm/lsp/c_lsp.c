@@ -7315,6 +7315,34 @@ static void c_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const cha
     }
 }
 
+/* An out-of-line method `void Cls::M() {}` in impl.cpp is extracted with the
+ * receiver "<impl-module>.Cls", while the class itself is registered under the
+ * header's module. Re-home such a method onto the class when the receiver names
+ * no registered type and exactly ONE registered class has that short name; an
+ * ambiguous short name leaves the method where it is. Returns true when any
+ * receiver changed (the caller re-finalizes the indices). */
+static bool c_rehome_out_of_line_methods(CBMArena *arena, CBMTypeRegistry *reg) {
+    CLSPContext tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.arena = arena;
+    tmp.registry = reg;
+    bool changed = false;
+    for (int i = 0; i < reg->func_count; i++) {
+        CBMRegisteredFunc *f = &reg->funcs[i];
+        const char *recv = f->receiver_type;
+        const char *dot = recv ? strrchr(recv, '.') : NULL;
+        if (!dot || cbm_registry_lookup_type(reg, recv)) {
+            continue;
+        }
+        const char *cls = c_resolve_scope_class_qn(&tmp, dot + 1);
+        if (cls && strcmp(cls, recv) != 0) {
+            f->receiver_type = cls;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 /* Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs.
  * Registers both C and C++ stdlibs (C is a subset; harmless overlap)
  * and all C-family defs. Shared READ-ONLY across resolve workers.
@@ -7342,6 +7370,9 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
         c_register_lsp_defs(arena, reg, "", d, 1);
     }
     cbm_registry_finalize(reg);
+    if (c_rehome_out_of_line_methods(arena, reg)) {
+        cbm_registry_finalize(reg);
+    }
     cbm_registry_build_type_short_index(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
     return reg;
