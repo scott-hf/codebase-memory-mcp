@@ -1,0 +1,115 @@
+# Incremental refresh performance (one-line edit to one .as file)
+
+Work item WI-2225. Branch `incr-integration`. Target (Scott): a one-line edit to
+a leaf file with no other connections refreshes in under 1 s. Status: not met;
+this doc is the full cost picture so the next pass does not start from scratch.
+
+## How to measure
+
+- Scratch repo: copy of PrjCruise `Script/` plus `Plugins/UmgDesignSystem/Source`
+  (7218 functions, ~87 MB db). Built by `.claude/refresh-timing.sh` (untracked);
+  lives at `C:/Users/scott/AppData/Local/Temp/hf-scratch/timing/rep`.
+- `docs/perf/incremental-route-check.sh`: warm daemon, append a comment to
+  `CruiseCameraConfig.as`, time `index_repository` full / fast / fast / moderate.
+- `docs/perf/incremental-profile.sh <exe> <outdir> <modes...>`: per-bucket
+  profile. Env: `CBM_PROFILE=1` (pass timings), `CBM_LOG_TS=1` (wall-clock `t=`
+  prefix and `e2e.mark` stage lines). Log lines to read: `pipeline.route`,
+  `pass.timing`, `delta.final_manifest`, `delta.staging_close`,
+  `pass.semantic.delta_closure`, `pass.importance_delta`.
+- Measure on a QUIET machine: other agents building roughly doubles every
+  CPU-bound bucket (round 3's post-fix run read 4.6 s vs 3.0 s for that reason).
+- Scratch repo has no `.git`; a real git repo adds git spawns (see below).
+
+## History (wall ms, one-line edit, warm daemon)
+
+| Stage | Wall |
+|---|---|
+| Before: fast over stored full DB promoted to full rebuild | 9000-20000 |
+| Round 1 (A route via closure_repair, B skip sim/semantic + dirty importance, C sealed clone, D cached exe fingerprint) | ~3500 |
+| Round 2 (file-copy staging, unsynced WAL switch) | 2800-3800 (no visible gain) |
+| Round 3 (no git spawn in non-git tree, monitor stop slices) | 2800-3300 measured pre-fix; fix gain est. 250-450, unconfirmed |
+| Round 4 (R4a/b/c merged, 2f0a4fe9) | see "Round 4 result" below |
+| No-edit `fast` call | ~925 |
+
+## Bucket table (round 3 pre-fix, `fast`, 3015 ms wall)
+
+| Bucket | ms |
+|---|---|
+| Exe load to process_start (329 MB exe) | 71 |
+| CLI identity/cohort/coordination | 55 |
+| CLI -> daemon IPC | 44 |
+| Daemon -> worker spawned | 14 |
+| Worker process start + memory init | 110 |
+| fast promoted to effective full, git context resolve | ~100 (5 after r3) |
+| Discover (requested mode) | 154 |
+| Baseline fresh manifest (git + discover + hash) | ~157 |
+| Rediscover at effective mode -> route | 60 |
+| Closure plan (extracts changed file) | 66 |
+| Stage clone 49, open 4, snapshot purge ~45 | ~100 |
+| Delta preseed (13139 proxies) | 130 |
+| Extract/registry/resolve for 1 file | ~50 |
+| Similarity | 15 |
+| Semantic edges over all 7218 functions (corpus finalize 87, LSH 104, score 58, tokenize 37; 0 edges produced) | 393 |
+| Delta patch | 42 |
+| Complexity recompute+store | 53 |
+| Importance recompute+store | 167 |
+| Final fresh manifest before publish | 186 |
+| Close staging store (WAL checkpoint) | ~300 |
+| Publish: coverage replace | 179 |
+| Publish: seal | 139 |
+| Publish: rename | 11 |
+| Worker exit, reap, daemon reply | ~135 |
+| CLI cleanup (monitor 250 ms idle sleep) | 168-210 (23 after r3) |
+| CLI exit to shell | 53 |
+
+Fixed process cost (exe load, spawn, init, IPC, exit) is ~500 ms and is the
+floor unless the worker is kept resident or the delta is applied in the daemon.
+
+## What each round changed
+
+- A (71a57537): promoted-mode rediscovery + `closure_try_plan` route.
+- B (78febd1f): skip similarity/semantic passes when no new Function/Method
+  (`delta_new_id_floor`); dirty-only importance rescore.
+- C (4dd1b4bd): `cbm_store_open_path_sealed_clone` (skip init_schema/user
+  indexes on a schema probe), Windows `CopyFileW` clone.
+- D (816addb9): exe build fingerprint cached in `<cache>/build-fingerprint.cache`
+  (hashing the exe cost 1.7-2.1 s per process).
+- R2 (1052bb8c, 60dbce02): `cbm_store_copy_sealed_path` file-copy backup with a
+  `staged_copy_readable` probe (corrupt main falls back to sqlite backup, keeps
+  `backup_failed_*` tests); `synchronous=OFF` during WAL switch.
+- R3 (19be6e76): `.git` presence check before spawning git; maintenance monitor
+  stop in 10 ms slices; `CBM_LOG_TS`/`e2e.mark` timing.
+- R4c (594d2f1e): one discovery shared by baseline manifest and routing; final
+  pre-publish check reuses baseline hash when size+mtime match and mtime is >3 s
+  older than baseline walk start; git context 7 spawns -> 2 (combined rev-parse,
+  fallback on git <2.31 or odd output).
+- R4b (fae914ef): complexity/importance write only changed rows; coverage
+  upsert instead of delete+reinsert; deferred checkpoint at staging close (seal
+  is the only checkpoint); importance scored via temp table, no full-node scan.
+- R4a (b670da4b): semantic scoring restricted to pairs that can affect edited
+  functions' edges (`CBM_SEM_DELTA_FULL=1` forces old scorer); doc-only
+  semantic pass skipped on delta route.
+
+## Remaining costs and what would remove them
+
+1. Semantic edges corpus finalize/LSH/tokenize (~230 ms): need a persisted
+   corpus + LSH signatures updated per changed file. Changes semantics (IDF
+   drifts as corpus changes), so needs a design decision.
+2. Delta preseed 13139 proxies (130 ms): resolution needs every registry name;
+   lazy needs on-demand DB lookups (resolution redesign).
+3. Fixed process cost ~500 ms: keep a resident worker / apply small deltas in
+   the daemon process instead of spawning a worker + staging copy.
+4. Staging copy of an 87 MB db (~100 ms clone + seal 139): in-place delta in
+   the live WAL db under one transaction would drop clone, seal, rename.
+5. Coverage shadow rebuild still runs when zero failures (fingerprint key not
+   stored in that case).
+6. Importance query plan not measured after R4b; check `written`/`symbols`.
+
+## Risks to remember
+
+- Same-size file replaced with preserved old mtime passes the final check
+  (pre-existing blind spot in change detection).
+- Non-git detection treats "no .git marker in any parent" as not-git.
+- Semantic delta result equals the previous delta pass, not a full rebuild
+  (old functions scored from thin stand-in nodes; gap pre-dates this work).
+- Test builds: ASan test-runner compile is ~1.5 h serial; reuse it.
