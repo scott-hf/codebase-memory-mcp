@@ -4387,6 +4387,13 @@ TEST(daemon_runtime_disconnect_cancels_blocked_non_index_child_and_preserves_oth
                        marker_written < (int)sizeof(marker) && cbm_mkdir_p(root, 0700) &&
                        cbm_mkdir_p(cache, 0700) && cbm_mkdir_p(bin, 0700) &&
                        runtime_test_copy_self_image(fake_git);
+    /* The context resolver only asks git when a git anchor is reachable from
+     * the root; give the fake git a .git to be asked about. */
+    char root_dotgit[RUNTIME_TEST_PATH_CAP] = {0};
+    int dotgit_written =
+        paths_ready ? snprintf(root_dotgit, sizeof(root_dotgit), "%s/.git", root) : -1;
+    paths_ready = paths_ready && dotgit_written > 0 &&
+                  dotgit_written < (int)sizeof(root_dotgit) && cbm_mkdir_p(root_dotgit, 0700);
 
     char path_bin[RUNTIME_TEST_PATH_CAP] = {0};
 #ifdef _WIN32

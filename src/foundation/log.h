@@ -123,6 +123,10 @@ void cbm_log_http_request(const char *component, const char *method, const char 
 void cbm_log_set_crash_durable(bool enabled);
 bool cbm_log_crash_durable(void);
 
+/* True when CBM_LOG_TS asked for wall-clock stamps on text lines. End-to-end
+ * request markers (cli/daemon/worker) are emitted only then. */
+bool cbm_log_ts_enabled(void);
+
 /* Optional log sink callback — called with the formatted log line. */
 typedef void (*cbm_log_sink_fn)(const char *line);
 void cbm_log_set_sink(cbm_log_sink_fn fn);

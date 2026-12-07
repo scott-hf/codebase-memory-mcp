@@ -4601,8 +4601,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int manifest_rc =
         cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest, &manifest_count);
+    cbm_log_info("delta.final_manifest", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     if (manifest_rc != 0 || !cbm_pipeline_semantic_manifests_equal(
                                 baseline_manifest, baseline_count, manifest, manifest_count)) {
         cbm_log_warn("delta.abort", "reason", "semantic_inputs_changed");
@@ -4692,8 +4694,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
              * are replaced by none, so turning it off leaves no stale rows. */
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         cbm_store_close(staging);
         staging = NULL;
+        cbm_log_info("delta.staging_close", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         result = cbm_pipeline_publish_staged(stage, &generation, false, true);
         cbm_log_info("delta.publish_total", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

@@ -140,6 +140,15 @@ static uint32_t main_startup_timeout_ms(void) {
 #include <unistd.h>
 #endif
 
+/* End-to-end request markers (CBM_LOG_TS=1 only): stamped lines that let one
+ * index_repository call be split into CLI start, coordination, daemon IPC and
+ * teardown buckets alongside the daemon's and the worker's own stamps. */
+static void main_e2e_mark(const char *stage) {
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", stage);
+    }
+}
+
 #ifndef CBM_VERSION
 #define CBM_VERSION "dev"
 #endif
@@ -1020,7 +1029,9 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
     bool maintenance_cancelled = false;
     const char *worker_scope_refused = NULL;
     if (!index_worker) {
+        main_e2e_mark("cli_daemon_execute_begin");
         result = main_local_cli_daemon_execute(tool_name, args_json, output_flags.quiet_requested);
+        main_e2e_mark("cli_daemon_execute_end");
     } else {
         srv = cbm_mcp_server_new(NULL);
         if (srv) {
@@ -1042,7 +1053,9 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
         maintenance_binding_failed = srv && !worker_scope_refused && !maintenance_context;
         if (srv && !worker_scope_refused && maintenance_context) {
             main_local_maintenance_server_bind(maintenance_context, srv);
+            main_e2e_mark("worker_tool_begin");
             result = cbm_mcp_handle_tool(srv, tool_name, args_json);
+            main_e2e_mark("worker_tool_end");
             /* Unbind under the same mutex used by cancellation before any
              * server teardown. The process-level monitor remains active
              * across all parsing and cleanup, but can no longer race a freed
@@ -2881,6 +2894,7 @@ int main(int argc, char **argv) {
      * heartbeat. */
     bool quiet_log_default = role != CBM_DAEMON_PROCESS_DAEMON && role != CBM_DAEMON_PROCESS_WORKER;
     cbm_log_init_for_process(quiet_log_default, role == CBM_DAEMON_PROCESS_WORKER);
+    main_e2e_mark("process_start");
     if (role == CBM_DAEMON_PROCESS_LOCAL_CLI && main_cli_flag_present(argc, argv, "--quiet")) {
         /* Apply quiet before local coordination begins, not only once tool
          * dispatch is reached, so pre-dispatch WARN chatter is suppressed. */
@@ -3004,6 +3018,7 @@ int main(int argc, char **argv) {
             goto local_cli_cleanup;
         }
         cbm_http_server_set_binary_path(local_executable);
+        main_e2e_mark("cli_identity_done");
 
         cohort_status = cbm_version_cohort_acquire(cohort_manager, &local_identity,
                                                    main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
@@ -3025,6 +3040,7 @@ int main(int argc, char **argv) {
                           remedy[0] ? " " : "", remedy);
             goto local_cli_cleanup;
         }
+        main_e2e_mark("cli_cohort_acquired");
         main_local_maintenance_context_init(&maintenance_context);
         maintenance_context_initialized = true;
         maintenance_monitor =
@@ -3036,6 +3052,7 @@ int main(int argc, char **argv) {
             goto local_cli_cleanup;
         }
 
+        main_e2e_mark("cli_monitor_started");
         int transition_status =
             main_local_transition_acquire(local_endpoint, feedback, &local_transition);
         if (transition_status != 1 || !local_transition) {
@@ -3094,8 +3111,10 @@ int main(int argc, char **argv) {
             goto local_cli_cleanup;
         }
 
+        main_e2e_mark("cli_coordination_done");
         result = handle_subcommand(argc, argv, project_locks, &maintenance_context);
         exit_code = result >= 0 ? result : EXIT_FAILURE;
+        main_e2e_mark("cli_subcommand_done");
 
     local_cli_cleanup:
         main_local_maintenance_finish(&maintenance_monitor, &maintenance_context,
@@ -3107,6 +3126,7 @@ int main(int argc, char **argv) {
          * still owns a local transition or project mutation lease. */
         cleanup_ok = main_version_cohort_close(&cohort_lease, &cohort_manager) && cleanup_ok;
         cbm_daemon_ipc_endpoint_free(local_endpoint);
+        main_e2e_mark("cli_cleanup_done");
         if (!cleanup_ok) {
             main_report_client_failure(role, "CLI coordination cleanup failed");
             return EXIT_FAILURE;

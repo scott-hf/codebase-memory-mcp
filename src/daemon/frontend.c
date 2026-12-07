@@ -197,7 +197,16 @@ static void *frontend_maintenance_monitor_worker(void *opaque) {
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
             atomic_store_explicit(&frontend_test_monitor_idle_sleep, idle_ms, memory_order_release);
 #endif
-            cbm_usleep(idle_ms * 1000U);
+            /* Sleep the idle cadence in short slices so stop() joins within
+             * one slice: an owner that finishes its work mid-cadence must not
+             * wait out the rest of it (up to 250 ms added to every CLI call).
+             * Only the probe above touches the marker lock; a slice is one
+             * atomic load. */
+            for (uint32_t slept = 0; slept < idle_ms &&
+                                     !atomic_load_explicit(&monitor->stopping, memory_order_acquire);
+                 slept += FRONTEND_MAINTENANCE_POLL_MS) {
+                cbm_usleep(FRONTEND_MAINTENANCE_POLL_MS * 1000U);
+            }
             continue;
         }
 

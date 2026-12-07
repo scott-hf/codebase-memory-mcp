@@ -460,6 +460,86 @@ void cbm_git_context_free(cbm_git_context_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
+static bool git_is_sep(char c) {
+    return c == '/' || c == '\\';
+}
+
+/* Probe one directory for a git anchor: a `.git` entry of any kind (repo dir
+ * or gitlink file), or the directory itself looking like a git dir (HEAD file
+ * next to objects/), as with a bare repository. Unavailable probes count as a
+ * hit so the caller falls back to asking git. */
+static bool git_dir_has_anchor(const char *dir, size_t len) {
+    static const char *const names[] = {".git", "HEAD"};
+    for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+        char probe[GIT_OUTPUT_MAX];
+        const char *sep = len > 0 && git_is_sep(dir[len - 1]) ? "" : "/";
+        int m = snprintf(probe, sizeof(probe), "%s%s%s", dir, sep, names[k]);
+        if (m <= 0 || m >= (int)sizeof(probe)) {
+            return true;
+        }
+        cbm_path_info_t info;
+        int r = cbm_path_info_utf8(probe, &info);
+        if (r == CBM_PATH_INFO_ABSENT) {
+            continue;
+        }
+        if (r != CBM_PATH_INFO_OK || k == 0) {
+            return true;
+        }
+        /* HEAD exists: a git dir only if objects/ sits beside it. */
+        m = snprintf(probe, sizeof(probe), "%s%sobjects", dir, sep);
+        if (m <= 0 || m >= (int)sizeof(probe) ||
+            cbm_path_info_utf8(probe, &info) != CBM_PATH_INFO_ABSENT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when git could find a repository from `path`: some directory from
+ * `path` up to the filesystem root holds a git anchor. Git discovers a
+ * repository only by that walk (the child environment drops GIT_DIR and
+ * GIT_WORK_TREE, and the ceiling/filesystem settings only stop it earlier),
+ * so no anchor means every `git -C path` query fails. Each such query is a
+ * process spawn (~100 ms on Windows), and an index run resolves the context
+ * three times, so a non-git tree skips them all. Relative or oversized paths
+ * answer true and keep asking git. */
+static bool git_path_may_be_in_repo(const char *path) {
+    if (!path_is_absolute(path)) {
+        return true;
+    }
+    char dir[GIT_OUTPUT_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s", path);
+    if (n <= 0 || n >= (int)sizeof(dir)) {
+        return true;
+    }
+    size_t len = (size_t)n;
+    while (len > 1 && git_is_sep(dir[len - 1])) {
+        dir[--len] = '\0';
+    }
+    for (;;) {
+        if (git_dir_has_anchor(dir, len)) {
+            return true;
+        }
+        size_t i = len;
+        while (i > 0 && !git_is_sep(dir[i - 1])) {
+            i--;
+        }
+        if (i == 0) {
+            return true; /* no separator left: cannot prove absence */
+        }
+        size_t parent = i - 1;
+        /* Keep the root separator: "/x" -> "/", "C:/x" -> "C:/". */
+        if (parent == 0 || (parent == 2 && dir[1] == ':')) {
+            parent = i;
+        }
+        if (parent >= len) {
+            return false; /* the root itself was probed */
+        }
+        dir[parent] = '\0';
+        len = parent;
+    }
+}
+
 int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     if (!out) {
         return CBM_NOT_FOUND;
@@ -480,7 +560,8 @@ int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
         return 0;
     }
 
-    if (git_capture(path, "rev-parse --show-toplevel", &out->worktree_root) != 0) {
+    if (!git_path_may_be_in_repo(path) ||
+        git_capture(path, "rev-parse --show-toplevel", &out->worktree_root) != 0) {
         out->is_git = false;
         return 0;
     }
@@ -537,8 +618,9 @@ int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t 
         return 0;
     }
     char worktree_root[GIT_OUTPUT_MAX];
-    if (git_capture_into(path, "rev-parse --show-toplevel", worktree_root, sizeof(worktree_root)) !=
-        0) {
+    if (!git_path_may_be_in_repo(path) ||
+        git_capture_into(path, "rev-parse --show-toplevel", worktree_root, sizeof(worktree_root)) !=
+            0) {
         return 0;
     }
     *is_git = true;

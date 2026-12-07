@@ -1612,6 +1612,9 @@ static application_attempt_status_t application_job_run_attempt(cbm_daemon_appli
         application->worker_ops.context, job->args_json, memory_budget_bytes, marker_path,
         quarantine_path, job->request_started_ms, &worker);
     application_tmp_unlock();
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", "daemon_worker_spawned");
+    }
     if (start_result != 0 || !worker) {
         return application_job_cancel_requested(job) ? APPLICATION_ATTEMPT_CANCELLED
                                                      : APPLICATION_ATTEMPT_START_FAILED;
@@ -3120,8 +3123,15 @@ static char *application_index_execute(void *context, const char *root_path, con
     if (!session || !root_path || !args_json) {
         return NULL;
     }
-    return async ? application_index_start_async(session, root_path, args_json)
-                 : application_index_run_sync(session, root_path, args_json);
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", "daemon_index_execute_begin");
+    }
+    char *response = async ? application_index_start_async(session, root_path, args_json)
+                           : application_index_run_sync(session, root_path, args_json);
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", "daemon_index_execute_end");
+    }
+    return response;
 }
 
 static void application_status_add_record(yyjson_mut_doc *doc, yyjson_mut_val *root,
@@ -3456,7 +3466,13 @@ static cbm_daemon_runtime_application_status_t application_tool_request(
         return CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
     }
     session->one_shot_request = true; /* only this request thread reads it */
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", "daemon_tool_begin", "tool", tool);
+    }
     char *response = cbm_mcp_handle_tool(session->mcp, tool, args);
+    if (cbm_log_ts_enabled()) {
+        cbm_log_info("e2e.mark", "stage", "daemon_tool_end", "tool", tool);
+    }
     session->one_shot_request = false;
     free(tool);
     free(args);

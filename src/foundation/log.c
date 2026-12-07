@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* These four are written by whatever thread configures logging and read by
  * every thread that logs — daemon connection workers, pipeline workers, the
@@ -37,6 +38,12 @@ static _Atomic CBMLogSinkMode g_log_sink_mode = CBM_LOG_SINK_REPLACE;
  * follows the same relaxed-atomic discipline as the four above. */
 static _Atomic bool g_log_crash_durable = false;
 
+/* CBM_LOG_TS=1 prefixes every text line with a wall-clock t=<sec>.<usec>
+ * stamp. Opt-in diagnostic: wall clock (not monotonic) so lines from the CLI,
+ * the daemon and the index worker - three processes - order on one axis when
+ * an end-to-end request is profiled. */
+static _Atomic bool g_log_ts = false;
+
 void cbm_log_set_crash_durable(bool enabled) {
     if (enabled) {
         /* Best effort by contract: setvbuf is only guaranteed before a stream's
@@ -46,6 +53,10 @@ void cbm_log_set_crash_durable(bool enabled) {
         (void)setvbuf(stderr, NULL, _IONBF, 0);
     }
     atomic_store_explicit(&g_log_crash_durable, enabled, memory_order_relaxed);
+}
+
+bool cbm_log_ts_enabled(void) {
+    return atomic_load_explicit(&g_log_ts, memory_order_relaxed);
 }
 
 bool cbm_log_crash_durable(void) {
@@ -85,6 +96,8 @@ void cbm_log_init_from_env(void) {
     /* Unrecognised value: leave the level unchanged (fail-open). */
 
 parse_format:;
+    const char *ts = cbm_runtime_getenv("CBM_LOG_TS");
+    atomic_store_explicit(&g_log_ts, ts && ts[0] != '\0' && ts[0] != '0', memory_order_relaxed);
     const char *fmt = cbm_runtime_getenv("CBM_LOG_FORMAT");
     if (fmt && fmt[0] != '\0') {
         char lower_fmt[8];
@@ -289,6 +302,15 @@ void cbm_log(CBMLogLevel level, const char *msg, ...) {
         }
         append_char(line_buf, sizeof(line_buf), &pos, '}');
     } else {
+        if (atomic_load_explicit(&g_log_ts, memory_order_relaxed)) {
+            struct timespec now;
+            if (timespec_get(&now, TIME_UTC) == TIME_UTC) {
+                char stamp[CBM_SZ_64];
+                (void)snprintf(stamp, sizeof(stamp), "t=%lld.%06ld ", (long long)now.tv_sec,
+                               (long)(now.tv_nsec / 1000));
+                append_raw(line_buf, sizeof(line_buf), &pos, stamp);
+            }
+        }
         append_raw(line_buf, sizeof(line_buf), &pos, "level=");
         append_text_atom(line_buf, sizeof(line_buf), &pos, level_str(level));
         append_raw(line_buf, sizeof(line_buf), &pos, " msg=");
