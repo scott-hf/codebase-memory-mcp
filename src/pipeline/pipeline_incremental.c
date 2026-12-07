@@ -4765,6 +4765,11 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        /* r4b: the stage is private; publish reopens it (WAL recovery) and the
+         * seal's TRUNCATE checkpoint under synchronous=FULL makes it durable.
+         * A close checkpoint here copied the same WAL pages a second time.
+         * Best-effort: on failure the close simply checkpoints as before. */
+        (void)cbm_store_defer_close_checkpoint(staging);
         cbm_store_close(staging);
         staging = NULL;
         cbm_log_info("delta.staging_close", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

@@ -483,6 +483,13 @@ cbm_store_t *cbm_store_open(const char *project);
 /* Close the store and free all resources. NULL-safe. */
 void cbm_store_close(cbm_store_t *s);
 
+/* Skip every checkpoint at close (the explicit PASSIVE one and SQLite's own
+ * last-connection checkpoint), leaving the WAL beside the file. Only for a
+ * PRIVATE stage that is reopened and sealed (TRUNCATE checkpoint under
+ * synchronous=FULL) before publish, or discarded with its sidecars: the
+ * seal then copies the WAL once instead of twice. */
+int cbm_store_defer_close_checkpoint(cbm_store_t *s);
+
 /* Get the underlying sqlite3 handle (for testing only). */
 struct sqlite3 *cbm_store_get_db(cbm_store_t *s);
 
