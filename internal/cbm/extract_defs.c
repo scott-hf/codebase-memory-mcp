@@ -4311,6 +4311,17 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
         return NULL;
     }
 
+    /* AngelScript: a type body without a trailing ';' is wrapped in
+     * unterminated_type_declaration, and the UCLASS()/USTRUCT()/UENUM() decorator is the
+     * wrapper's sibling, not the class_specifier's. */
+    {
+        TSNode wrap = ts_node_parent(node);
+        if (!ts_node_is_null(wrap) &&
+            strcmp(ts_node_type(wrap), "unterminated_type_declaration") == 0) {
+            node = wrap;
+        }
+    }
+
     int count = 0;
     TSNode prev = ts_node_prev_sibling(node);
     while (!ts_node_is_null(prev)) {
