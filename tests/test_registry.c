@@ -1595,6 +1595,43 @@ TEST(name_guess_as_binds_ufunction_only) {
     PASS();
 }
 
+/* A bare AS call in a class whose base lives outside the index (a plugin class) may be an
+ * inherited member: the lone project UFUNCTION of the same name is no evidence (GetPawn). A class
+ * whose bases all resolve keeps the lift (the mixin-library case). */
+TEST(name_guess_as_unresolved_base_vetoes_unique_name) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "GetPawn", "proj.hdr.UEquip.GetPawn", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "UBaseKnown", "proj.hdr.UBaseKnown", "Class", CBM_LANG_CPP, false);
+    cbm_registry_mark_reflected_json(r, "proj.hdr.UEquip.GetPawn",
+                                     "{\"decorators\":[\"UFUNCTION(BlueprintPure)\"]}");
+    cbm_gbuf_t *graph = cbm_gbuf_new("proj", "/tmp");
+    ASSERT_NOT_NULL(graph);
+    cbm_gbuf_upsert_node(graph, "Class", "UTaskRest", "proj.as.UTaskRest", "a.as", 1, 9,
+                         "{\"base_classes\":[\"UHF_TaskBase\"]}");
+    cbm_gbuf_upsert_node(graph, "Class", "UKnownUser", "proj.as.UKnownUser", "b.as", 1, 9,
+                         "{\"base_classes\":[\"UBaseKnown\"]}");
+    cbm_gbuf_upsert_node(graph, "Class", "UPlain", "proj.as.UPlain", "c.as", 1, 9, "{}");
+
+    ASSERT_TRUE(cbm_registry_caller_base_unresolved(r, graph, "proj.as.UTaskRest.HasHungry"));
+    ASSERT_FALSE(cbm_registry_caller_base_unresolved(r, graph, "proj.as.UKnownUser.Run"));
+    ASSERT_FALSE(cbm_registry_caller_base_unresolved(r, graph, "proj.as.UPlain.Run"));
+    ASSERT_FALSE(cbm_registry_caller_base_unresolved(r, graph, "proj.as.Missing.Run"));
+
+    cbm_resolution_t g = {.qualified_name = "proj.hdr.UEquip.GetPawn",
+                          .strategy = "unique_name",
+                          .confidence = 0.75,
+                          .candidate_count = 1};
+    ASSERT_FALSE(cbm_registry_name_guess_vetoed_in(r, CBM_LANG_ANGELSCRIPT, &g, "GetPawn", false));
+    ASSERT_TRUE(cbm_registry_name_guess_vetoed_in(r, CBM_LANG_ANGELSCRIPT, &g, "GetPawn", true));
+    /* class-qualified static calls are evidence-backed and unaffected */
+    g.strategy = "qualified_suffix";
+    ASSERT_FALSE(
+        cbm_registry_name_guess_vetoed_in(r, CBM_LANG_ANGELSCRIPT, &g, "UEquip::GetPawn", true));
+    cbm_gbuf_free(graph);
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(name_guess_vetoed_across_languages) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "get", "builtins.dict.get", "Method", CBM_LANG_PYTHON, false);
@@ -4068,6 +4105,7 @@ SUITE(registry) {
     RUN_TEST(cross_language_suffix_match_drops_py_vs_js);
     RUN_TEST(lang_resolution_compatible_families);
     RUN_TEST(name_guess_as_binds_ufunction_only);
+    RUN_TEST(name_guess_as_unresolved_base_vetoes_unique_name);
     RUN_TEST(name_guess_vetoed_across_languages);
     RUN_TEST(angelscript_name_guess_onto_cpp_vetoed);
     RUN_TEST(same_module_vetoed_across_languages);

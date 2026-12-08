@@ -3698,12 +3698,75 @@ CBMLanguage cbm_registry_veto_caller_lang(CBMLanguage lang, const char *rel_path
     return lang;
 }
 
+bool cbm_registry_caller_base_unresolved(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                         const char *enclosing_func_qn) {
+    if (!r || !graph || !enclosing_func_qn) {
+        return false;
+    }
+    const char *dot = strrchr(enclosing_func_qn, '.');
+    if (!dot || dot == enclosing_func_qn) {
+        return false;
+    }
+    char class_qn[CBM_SZ_1K];
+    size_t n = (size_t)(dot - enclosing_func_qn);
+    if (n >= sizeof(class_qn)) {
+        return false;
+    }
+    memcpy(class_qn, enclosing_func_qn, n);
+    class_qn[n] = '\0';
+    const cbm_gbuf_node_t *cls = cbm_gbuf_find_by_qn(graph, class_qn);
+    if (!cls || !cls->properties_json || !strstr(cls->properties_json, "\"base_classes\"")) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(cls->properties_json, strlen(cls->properties_json), 0);
+    if (!doc) {
+        return false;
+    }
+    bool unresolved = false;
+    yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+    size_t i;
+    size_t max;
+    yyjson_val *base;
+    yyjson_arr_foreach(bases, i, max, base) {
+        const char *name = yyjson_get_str(base);
+        if (!name || !name[0]) {
+            continue;
+        }
+        const char *tail = name;
+        for (const char *p = name; *p; p++) {
+            if (*p == '.' || *p == ':') {
+                tail = p + 1;
+            }
+        }
+        char simple[CBM_SZ_256];
+        snprintf(simple, sizeof(simple), "%s", tail);
+        char *lt = strchr(simple, '<');
+        if (lt) {
+            *lt = '\0';
+        }
+        if (simple[0] && !cbm_registry_has_type_named(r, simple)) {
+            unresolved = true;
+            break;
+        }
+    }
+    yyjson_doc_free(doc);
+    return unresolved;
+}
+
+bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
+                                         const cbm_resolution_t *res, const char *callee_name) {
+    return cbm_registry_name_guess_vetoed_in(r, caller_lang, res, callee_name, false);
+}
+
 /* `callee_name` (NULL = unknown) is the spelling at the call site. A unique_name answer for an
  * AngelScript call onto a reflected C++ function stands only for a bare call: `PC.GetControlledPawn`
  * names a member of some receiver, and a lone project UFUNCTION of the same name is no evidence
- * that the receiver is that class. */
-bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
-                                         const cbm_resolution_t *res, const char *callee_name) {
+ * that the receiver is that class. `caller_base_unresolved`: the caller's class derives from a
+ * type the index lacks (a plugin class outside the project), so a bare call may be an inherited
+ * member the lone project UFUNCTION merely shares a name with: no unique_name lift then. */
+bool cbm_registry_name_guess_vetoed_in(const cbm_registry_t *r, CBMLanguage caller_lang,
+                                       const cbm_resolution_t *res, const char *callee_name,
+                                       bool caller_base_unresolved) {
     if (!r || !res || caller_lang < 0 || caller_lang >= CBM_LANG_COUNT || !res->qualified_name ||
         !res->qualified_name[0] || !res->strategy) {
         return false;
@@ -3730,6 +3793,7 @@ bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage ca
             ((strcmp(res->strategy, "qualified_suffix") == 0 &&
               reflected_qualifier_is_owner(res->qualified_name, callee_name)) ||
              (strcmp(res->strategy, "unique_name") == 0 && res->candidate_count <= 1 &&
+              !caller_base_unresolved &&
               !(callee_name && (strchr(callee_name, '.') || strstr(callee_name, "::")))))) {
             return false;
         }

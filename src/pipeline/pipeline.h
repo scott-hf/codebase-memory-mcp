@@ -412,6 +412,15 @@ bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_
  * exception to receiver-less calls. The pipeline passes call->callee_name. */
 bool cbm_registry_name_guess_vetoed_call(const cbm_registry_t *r, CBMLanguage caller_lang,
                                          const cbm_resolution_t *res, const char *callee_name);
+/* As _call, plus `caller_base_unresolved` (see cbm_registry_caller_base_unresolved): when true the
+ * AngelScript -> reflected C++ unique_name lift does not apply. */
+bool cbm_registry_name_guess_vetoed_in(const cbm_registry_t *r, CBMLanguage caller_lang,
+                                       const cbm_resolution_t *res, const char *callee_name,
+                                       bool caller_base_unresolved);
+/* True when the class enclosing `enclosing_func_qn` (its graph node's base_classes) names a base
+ * type the registry does not hold. False when unknown (no class node, no bases). */
+bool cbm_registry_caller_base_unresolved(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                         const char *enclosing_func_qn);
 /* The language the cross-language veto judges a file (a call's, and the registry entries its
  * definitions register under) by. A project's extra_extensions may
  * map `.as` to c++ (the grammar was once a C++ fork), which would hide the AngelScript -> C++

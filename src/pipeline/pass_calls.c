@@ -1099,8 +1099,13 @@ static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
          * the fallbacks below, so the route/HTTP classification still runs.
          * MUST match pass_parallel.c. */
-        if (cbm_registry_name_guess_vetoed_call(
-                ctx->registry, cbm_registry_veto_caller_lang(lang, rel), &res, call->callee_name)) {
+        CBMLanguage veto_lang = cbm_registry_veto_caller_lang(lang, rel);
+        if (cbm_registry_name_guess_vetoed_in(
+                ctx->registry, veto_lang, &res, call->callee_name,
+                veto_lang == CBM_LANG_ANGELSCRIPT && res.strategy &&
+                    strcmp(res.strategy, "unique_name") == 0 &&
+                    cbm_registry_caller_base_unresolved(ctx->registry, ctx->gbuf,
+                                                        call->enclosing_func_qn))) {
             res = (cbm_resolution_t){0};
         }
     }
