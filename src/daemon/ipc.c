@@ -338,6 +338,31 @@ bool cbm_daemon_ipc_windows_legacy_names(const char *canonical_runtime_parent,
            mutex_length > 0 && (size_t)mutex_length < CBM_DAEMON_IPC_WINDOWS_NAME_CAP;
 }
 
+/* A packaged desktop app (MSIX/AppX) gives its child shells a private overlay of
+ * %LOCALAPPDATA%: the same path string names a different directory for them
+ * than for an unpackaged gateway/daemon, while the named pipe stays global. The
+ * CLI then sees the live pipe next to its own free copy of the group lock file.
+ * That shape (first lock, pipe present) is the only one this explains, so only
+ * it is re-labelled; any other refusal keeps its original reason. */
+bool cbm_daemon_ipc_windows_seal_reason(bool first, int pipe, bool packaged, char *out,
+                                        size_t capacity) {
+    if (!out || capacity == 0U || (pipe != 0 && pipe != 1)) {
+        return false;
+    }
+    int written;
+    if (first && pipe == 1 && packaged) {
+        written = snprintf(out, capacity,
+                           "first=1 pipe=1 reason=lock-dir-virtualized: this process has package "
+                           "identity, so %%LOCALAPPDATA%% is redirected and the daemon's lock "
+                           "directory is not the one it sees; set CBM_RUNTIME_DIR to the same "
+                           "directory outside AppData for the CLI and the daemon");
+    } else {
+        written = snprintf(out, capacity, "first=%d pipe=%d reason=%s", first ? 1 : 0, pipe,
+                           first ? "sentinel-without-group-lock" : "group-lock-without-sentinel");
+    }
+    return written > 0 && (size_t)written < capacity;
+}
+
 static bool windows_sid_valid(const uint8_t *sid, size_t sid_length) {
     enum {
         WINDOWS_SID_HEADER_SIZE = 8,
@@ -6309,6 +6334,22 @@ static int win_startup_v2_try_acquire(cbm_private_lock_directory_t *directory,
     return status == CBM_PRIVATE_FILE_LOCK_BUSY ? 0 : -1;
 }
 
+/* True when the process runs with package identity (GetCurrentPackageFullName
+ * != APPMODEL_ERROR_NO_PACKAGE). Resolved dynamically: the API is Win8+. */
+static bool win_process_has_package_identity(void) {
+    typedef LONG(WINAPI * package_name_fn)(UINT32 *, PWSTR);
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    package_name_fn get_name =
+        kernel ? (package_name_fn)(void (*)(void))GetProcAddress(kernel, "GetCurrentPackageFullName")
+               : NULL;
+    if (!get_name) {
+        return false;
+    }
+    UINT32 length = 0;
+    LONG result = get_name(&length, NULL);
+    return result == ERROR_INSUFFICIENT_BUFFER; /* 15700 = no package */
+}
+
 static bool win_legacy_sentinel_conflict(DWORD error) {
     return error == ERROR_ACCESS_DENIED || error == ERROR_PIPE_BUSY ||
            error == ERROR_ALREADY_EXISTS;
@@ -6349,9 +6390,11 @@ static int win_participant_group_join_locked(const cbm_daemon_ipc_endpoint_t *en
     int pipe = win_legacy_pipe_probe(endpoint);
     if ((first && pipe != 0) || (!first && pipe != 1)) {
         if (pipe >= 0) {
-            ipc_validation_detail_set("first=%d pipe=%d reason=%s", first ? 1 : 0, pipe,
-                                      first ? "sentinel-without-group-lock"
-                                            : "group-lock-without-sentinel");
+            char reason[sizeof(ipc_validation_detail_buffer)];
+            if (cbm_daemon_ipc_windows_seal_reason(first, pipe, win_process_has_package_identity(),
+                                                   reason, sizeof(reason))) {
+                ipc_validation_detail_set("%s", reason);
+            }
         }
         win_private_lock_release_complete(&exclusive_probe);
         return pipe < 0 ? -1 : 0;

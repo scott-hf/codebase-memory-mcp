@@ -35,6 +35,11 @@ bool cbm_daemon_ipc_windows_legacy_names(const char *canonical_runtime_parent,
                                          char pipe_out[CBM_DAEMON_IPC_WINDOWS_NAME_CAP],
                                          char startup_mutex_out[CBM_DAEMON_IPC_WINDOWS_NAME_CAP]);
 
+/* Diagnostic text for a participant-group join refusal (pipe is 0 or 1).
+ * first && pipe==1 && packaged yields reason=lock-dir-virtualized. */
+bool cbm_daemon_ipc_windows_seal_reason(bool first, int pipe, bool packaged, char *out,
+                                        size_t capacity);
+
 bool cbm_daemon_ipc_windows_rendezvous_record_encode(
     const uint8_t nonce[CBM_DAEMON_IPC_WINDOWS_NONCE_SIZE], const char *address,
     uint8_t record_out[CBM_DAEMON_IPC_WINDOWS_RENDEZVOUS_RECORD_SIZE]);

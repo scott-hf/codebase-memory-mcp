@@ -634,6 +634,24 @@ TEST(daemon_ipc_windows_legacy_names_are_frozen_for_migration) {
     PASS();
 }
 
+TEST(daemon_ipc_windows_seal_reason_names_virtualized_lock_dir) {
+    char reason[384];
+
+    ASSERT_TRUE(cbm_daemon_ipc_windows_seal_reason(true, 1, true, reason, sizeof(reason)));
+    ASSERT_TRUE(strstr(reason, "first=1 pipe=1 reason=lock-dir-virtualized") == reason);
+    ASSERT_TRUE(strstr(reason, "CBM_RUNTIME_DIR") != NULL);
+
+    ASSERT_TRUE(cbm_daemon_ipc_windows_seal_reason(true, 1, false, reason, sizeof(reason)));
+    ASSERT_STR_EQ(reason, "first=1 pipe=1 reason=sentinel-without-group-lock");
+
+    ASSERT_TRUE(cbm_daemon_ipc_windows_seal_reason(false, 0, true, reason, sizeof(reason)));
+    ASSERT_STR_EQ(reason, "first=0 pipe=0 reason=group-lock-without-sentinel");
+
+    ASSERT_FALSE(cbm_daemon_ipc_windows_seal_reason(true, -1, true, reason, sizeof(reason)));
+    ASSERT_FALSE(cbm_daemon_ipc_windows_seal_reason(true, 1, true, reason, 8));
+    PASS();
+}
+
 TEST(daemon_ipc_windows_rendezvous_record_is_exact_and_canonical) {
     static const uint8_t nonce[CBM_DAEMON_IPC_WINDOWS_NONCE_SIZE] = {
         0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
@@ -6454,6 +6472,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_pending_timeout_cancelled_returns_timeout);
     RUN_TEST(daemon_ipc_windows_generation_address_binds_account_key_and_nonce);
     RUN_TEST(daemon_ipc_windows_legacy_names_are_frozen_for_migration);
+    RUN_TEST(daemon_ipc_windows_seal_reason_names_virtualized_lock_dir);
     RUN_TEST(daemon_ipc_windows_rendezvous_record_is_exact_and_canonical);
 #ifdef _WIN32
     RUN_TEST(daemon_ipc_windows_default_endpoint_ignores_temp_environment);
