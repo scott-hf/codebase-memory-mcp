@@ -3967,6 +3967,19 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 break;
             }
         }
+        if (!fresh_row && probe_files[i].size == 0) {
+            /* A 0-byte file is never extracted (read status EMPTY), so the
+             * probe builds no row for it: its surface is the empty one. Only a
+             * file that truly has no content gets this; an unreadable or
+             * unparsed non-empty file still declines below. */
+            static const cbm_lsp_surface_row_t empty_row = {.defs_json = "[]",
+                                                            .surface_sha = ""};
+            fresh_row = &empty_row;
+            if (!stored_row) {
+                /* never had a surface and still has none: nothing moved */
+                continue;
+            }
+        }
         if (!stored_row || !fresh_row) {
             why = "missing_surface_row";
             break;

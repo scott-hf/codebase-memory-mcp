@@ -8613,6 +8613,35 @@ TEST(pipeline_closure_repair_new_file_declines_to_full) {
     PASS();
 }
 
+/* A comment-only file truncated to 0 bytes has no extraction result (read
+ * status EMPTY), so the probe builds no surface row for it. That used to read
+ * as missing_surface_row and force a full rebuild; a file with no content has
+ * an empty surface, so the closure route must hold. */
+TEST(pipeline_closure_repair_emptied_file_holds_route) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_closure_empty_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    closure_probe_repo(tmp);
+    write_temp_file(tmp, "Stub.as", "// nothing here yet\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/closure.db", tmp);
+    cbm_pipeline_t *baseline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(baseline);
+    ASSERT_EQ(cbm_pipeline_run(baseline), 0);
+    cbm_pipeline_free(baseline);
+
+    write_temp_file(tmp, "Stub.as", "");
+    cbm_pipeline_t *incr = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(incr);
+    ASSERT_EQ(cbm_pipeline_run(incr), 0);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(incr);
+
+    th_rmtree(tmp);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    PASS();
+}
+
 static int stem_index(const char *repo, const char *db) {
     cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
     if (!p) {
@@ -41219,6 +41248,7 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);
     RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);
     RUN_TEST(pipeline_closure_repair_new_file_declines_to_full);
+    RUN_TEST(pipeline_closure_repair_emptied_file_holds_route);
     RUN_TEST(incremental_stem_mark_deletion_rebuilds);
     RUN_TEST(incremental_env_join_repair_keeps_unchanged_pairs);
     RUN_TEST(pipeline_closure_repair_budget_declines_to_full);
