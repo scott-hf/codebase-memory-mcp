@@ -1643,8 +1643,11 @@ TEST(name_guess_as_low_confidence_suffix_match_dropped) {
                           .confidence = 0.02,
                           .candidate_count = 82};
     ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
+    /* Three same-named members: no count penalty (0.55), still an ambiguous guess. */
     g.confidence = 0.55;
-    g.candidate_count = 2;
+    g.candidate_count = 3;
+    ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
+    g.candidate_count = 1;
     ASSERT_FALSE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
     g.confidence = 0.02;
     g.candidate_count = 82;

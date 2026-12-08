@@ -3781,9 +3781,11 @@ bool cbm_registry_name_guess_vetoed_in(const cbm_registry_t *r, CBMLanguage call
     }
     /* AngelScript floor: a suffix_match this thin (candidate_count_penalty over dozens of
      * same-named members, e.g. `IsValid`) is a coin-toss among unrelated classes, not a call
-     * edge, even AS -> AS. Typed receivers arrive as lsp_* and never reach this veto. */
+     * edge, even AS -> AS. So is one over only 2-3 same-named members (the penalty starts above
+     * 3 candidates, so confidence stays 0.55): a bare `IsValid(x)` binds the first class's
+     * member. Typed receivers arrive as lsp_* and never reach this veto. */
     if (caller_lang == CBM_LANG_ANGELSCRIPT && strcmp(res->strategy, "suffix_match") == 0 &&
-        res->confidence < AS_SUFFIX_MATCH_FLOOR) {
+        (res->confidence < AS_SUFFIX_MATCH_FLOOR || res->candidate_count >= 2)) {
         return true;
     }
     CBMLanguage target_lang = registry_entry_language(r, res->qualified_name);
