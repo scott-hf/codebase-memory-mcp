@@ -4,7 +4,8 @@
  *
  * Reads extra_extensions from:
  *   Global:  $XDG_CONFIG_HOME/codebase-memory-mcp/config.json
- *            (falls back to ~/.config/codebase-memory-mcp/config.json)
+ *            (falls back to ~/.config/codebase-memory-mcp/config.json;
+ *            on Windows: %APPDATA%\codebase-memory-mcp\config.json)
  *   Project: {repo_root}/.codebase-memory.json
  *
  * Project config wins over global. Unknown language values warn and are
