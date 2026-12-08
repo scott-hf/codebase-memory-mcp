@@ -2938,6 +2938,78 @@ TEST(daemon_ipc_local_transition_coexists_with_active_daemon_lifetime) {
     PASS();
 }
 
+/* Reproducer for "pre-coordination or unverified CBM generation is active" on
+ * Windows: a daemon that took the startup-lock handoff and joined the
+ * participant group (host.c / runtime.c path) must keep group SH held for its
+ * whole life, so that CLI seals -- repeated, after the daemon dropped the
+ * startup lock -- observe first=0 and never take the first&&pipe-present
+ * branch (status 0). A failure here with the detail
+ * "reason=sentinel-without-group-lock" means the daemon holds the sentinel pipe
+ * without the group-v1 SH lock. */
+TEST(daemon_ipc_daemon_participant_keeps_group_lock_for_repeated_seals) {
+    static const char key[] = "5f5f707081819292";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    char detail[384] = {0};
+    cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+    cbm_daemon_ipc_startup_lock_t *startup = NULL;
+    cbm_daemon_ipc_participant_guard_t *daemon_participant = NULL;
+    cbm_daemon_ipc_local_transition_t *first = NULL;
+    cbm_daemon_ipc_local_transition_t *second = NULL;
+
+    bool parent_ok = ipc_test_parent_new(parent, "local-daemon-group");
+    if (parent_ok) {
+        endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+    }
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+    }
+    int startup_result =
+        endpoint ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup) : -1;
+    bool handoff = startup_result == 1 && cbm_daemon_ipc_startup_lock_prepare_handoff(startup);
+    int participant_result =
+        handoff ? cbm_daemon_ipc_participant_guard_try_join(endpoint, &daemon_participant) : -1;
+    cbm_daemon_ipc_startup_lock_release(&startup);
+    startup = NULL;
+
+    int first_acquired =
+        participant_result == 1 ? cbm_daemon_ipc_local_transition_try_acquire(endpoint, &first)
+                                : -1;
+    int first_sealed =
+        first_acquired == 1 ? cbm_daemon_ipc_local_transition_seal_legacy(first) : -1;
+    (void)snprintf(detail, sizeof(detail), "%s", cbm_daemon_ipc_validation_detail());
+    bool first_released = first_sealed == 1 && cbm_daemon_ipc_local_transition_release(&first);
+
+    int second_acquired =
+        first_released ? cbm_daemon_ipc_local_transition_try_acquire(endpoint, &second) : -1;
+    int second_sealed =
+        second_acquired == 1 ? cbm_daemon_ipc_local_transition_seal_legacy(second) : -1;
+    char detail2[384] = {0};
+    (void)snprintf(detail2, sizeof(detail2), "%s", cbm_daemon_ipc_validation_detail());
+    (void)cbm_daemon_ipc_local_transition_release(&second);
+    (void)cbm_daemon_ipc_local_transition_release(&first);
+    bool participant_released = cbm_daemon_ipc_participant_guard_release(&daemon_participant);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(parent_ok);
+    ASSERT_EQ(startup_result, 1);
+    ASSERT_TRUE(handoff);
+    ASSERT_EQ(participant_result, 1);
+    ASSERT_EQ(first_acquired, 1);
+    ASSERT_EQ(first_sealed, 1);
+    ASSERT_TRUE(first_released);
+    ASSERT_EQ(second_acquired, 1);
+    ASSERT_EQ(second_sealed, 1);
+#ifdef _WIN32
+    /* A successful seal clears the seal-detail buffer. */
+    ASSERT_STR_EQ(detail, "");
+    ASSERT_STR_EQ(detail2, "");
+#endif
+    ASSERT_TRUE(participant_released);
+    PASS();
+}
+
 TEST(daemon_ipc_local_participants_overlap_and_allow_modern_startup) {
     static const char key[] = "5e5e6f6f70708181";
     char parent[TEST_PATH_CAP] = {0};
@@ -6413,6 +6485,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_startup_lock_has_one_winner);
     RUN_TEST(daemon_ipc_activation_probe_ignores_matching_startup_claim_only);
     RUN_TEST(daemon_ipc_local_transition_coexists_with_active_daemon_lifetime);
+    RUN_TEST(daemon_ipc_daemon_participant_keeps_group_lock_for_repeated_seals);
     RUN_TEST(daemon_ipc_local_participants_overlap_and_allow_modern_startup);
     RUN_TEST(daemon_ipc_windows_local_transition_release_reports_live_gate_contention);
     RUN_TEST(daemon_ipc_windows_local_transition_release_retries_retained_mutex);

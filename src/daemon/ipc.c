@@ -6341,20 +6341,32 @@ static int win_participant_group_join_locked(const cbm_daemon_ipc_endpoint_t *en
         return -1;
     }
     if (first && !allow_first) {
+        ipc_validation_detail_set("first=1 pipe=-1 reason=first-not-allowed");
         win_private_lock_release_complete(&exclusive_probe);
         return 0;
     }
 
     int pipe = win_legacy_pipe_probe(endpoint);
     if ((first && pipe != 0) || (!first && pipe != 1)) {
+        if (pipe >= 0) {
+            ipc_validation_detail_set("first=%d pipe=%d reason=%s", first ? 1 : 0, pipe,
+                                      first ? "sentinel-without-group-lock"
+                                            : "group-lock-without-sentinel");
+        }
         win_private_lock_release_complete(&exclusive_probe);
         return pipe < 0 ? -1 : 0;
     }
     DWORD create_error = ERROR_SUCCESS;
     HANDLE sentinel = win_legacy_sentinel_new(endpoint, first, &create_error);
     if (sentinel == INVALID_HANDLE_VALUE) {
+        bool conflict = win_legacy_sentinel_conflict(create_error);
+        if (conflict) {
+            ipc_validation_detail_set("first=%d pipe=%d reason=sentinel-create-conflict "
+                                      "error=%lu",
+                                      first ? 1 : 0, pipe, (unsigned long)create_error);
+        }
         win_private_lock_release_complete(&exclusive_probe);
-        return win_legacy_sentinel_conflict(create_error) ? 0 : -1;
+        return conflict ? 0 : -1;
     }
     if (exclusive_probe) {
         win_private_lock_release_complete(&exclusive_probe);
@@ -6370,6 +6382,10 @@ static int win_participant_group_join_locked(const cbm_daemon_ipc_endpoint_t *en
     if (group_status != CBM_PRIVATE_FILE_LOCK_OK) {
         win_private_lock_release_complete(&group);
         (void)CloseHandle(sentinel);
+        if (group_status == CBM_PRIVATE_FILE_LOCK_BUSY) {
+            ipc_validation_detail_set("first=%d pipe=%d reason=group-sh-lock-busy", first ? 1 : 0,
+                                      pipe);
+        }
         return group_status == CBM_PRIVATE_FILE_LOCK_BUSY ? 0 : -1;
     }
     *group_out = group;
@@ -7355,8 +7371,12 @@ int cbm_daemon_ipc_local_transition_seal_legacy(cbm_daemon_ipc_local_transition_
     win_legacy_mutex_guard_t *legacy_guard = NULL;
     int legacy = win_legacy_mutex_guard_try_acquire(transition->endpoint, &legacy_guard);
     if (legacy != 1) {
+        if (legacy == 0) {
+            ipc_validation_detail_set("first=-1 pipe=-1 reason=legacy-mutex-timeout");
+        }
         return legacy;
     }
+    ipc_validation_detail_set("%s", "");
     int joined =
         win_participant_group_join_locked(transition->endpoint, transition->directory, true,
                                           &transition->group_lock, &transition->legacy_sentinel);

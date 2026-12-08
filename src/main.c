@@ -3245,6 +3245,11 @@ int main(int argc, char **argv) {
             (void)fprintf(stderr, "codebase-memory-mcp: CBM CLI could not start because a "
                                   "pre-coordination or unverified CBM generation is active; close "
                                   "all CBM sessions and commands, then retry\n");
+            if (seal_status == 0) {
+                const char *seal_detail = cbm_daemon_ipc_validation_detail();
+                (void)fprintf(stderr, "codebase-memory-mcp: seal detail: %s\n",
+                              seal_detail && seal_detail[0] ? seal_detail : "unrecorded");
+            }
             goto local_cli_cleanup;
         }
 
