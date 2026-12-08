@@ -80,6 +80,8 @@ const char *cbm_confidence_band(double score) {
 #define CONF_FUZZY_MULTI 0.30
 /* Candidate count penalty cap */
 #define CANDIDATE_PENALTY_CAP 3.0
+/* AngelScript suffix_match answers below this confidence are dropped (about 17+ candidates). */
+#define AS_SUFFIX_MATCH_FLOOR 0.1
 
 /* ── Internal types ──────────────────────────────────────────────── */
 
@@ -3776,6 +3778,13 @@ bool cbm_registry_name_guess_vetoed_in(const cbm_registry_t *r, CBMLanguage call
         strcmp(res->strategy, "field_type_hint") != 0 &&
         strcmp(res->strategy, "same_module") != 0) {
         return false;
+    }
+    /* AngelScript floor: a suffix_match this thin (candidate_count_penalty over dozens of
+     * same-named members, e.g. `IsValid`) is a coin-toss among unrelated classes, not a call
+     * edge, even AS -> AS. Typed receivers arrive as lsp_* and never reach this veto. */
+    if (caller_lang == CBM_LANG_ANGELSCRIPT && strcmp(res->strategy, "suffix_match") == 0 &&
+        res->confidence < AS_SUFFIX_MATCH_FLOOR) {
+        return true;
     }
     CBMLanguage target_lang = registry_entry_language(r, res->qualified_name);
     /* AngelScript shares the C family only for evidence-backed binding (the

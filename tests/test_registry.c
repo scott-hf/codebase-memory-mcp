@@ -1632,6 +1632,28 @@ TEST(name_guess_as_unresolved_base_vetoes_unique_name) {
     PASS();
 }
 
+/* An AngelScript suffix_match over dozens of same-named members (`IsValid`) lands at ~0.02: no
+ * receiver evidence, so it is dropped. A thicker AS suffix_match and other strategies stand. */
+TEST(name_guess_as_low_confidence_suffix_match_dropped) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "IsValid", "proj.as.UEfzUAI_EntityInfoBase.IsValid", "Method",
+                          CBM_LANG_ANGELSCRIPT, false);
+    cbm_resolution_t g = {.qualified_name = "proj.as.UEfzUAI_EntityInfoBase.IsValid",
+                          .strategy = "suffix_match",
+                          .confidence = 0.02,
+                          .candidate_count = 82};
+    ASSERT_TRUE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
+    g.confidence = 0.55;
+    g.candidate_count = 2;
+    ASSERT_FALSE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
+    g.confidence = 0.02;
+    g.candidate_count = 82;
+    g.strategy = "unique_name";
+    ASSERT_FALSE(cbm_registry_name_guess_vetoed_call(r, CBM_LANG_ANGELSCRIPT, &g, "IsValid"));
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(name_guess_vetoed_across_languages) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "get", "builtins.dict.get", "Method", CBM_LANG_PYTHON, false);
@@ -4106,6 +4128,7 @@ SUITE(registry) {
     RUN_TEST(lang_resolution_compatible_families);
     RUN_TEST(name_guess_as_binds_ufunction_only);
     RUN_TEST(name_guess_as_unresolved_base_vetoes_unique_name);
+    RUN_TEST(name_guess_as_low_confidence_suffix_match_dropped);
     RUN_TEST(name_guess_vetoed_across_languages);
     RUN_TEST(angelscript_name_guess_onto_cpp_vetoed);
     RUN_TEST(same_module_vetoed_across_languages);
