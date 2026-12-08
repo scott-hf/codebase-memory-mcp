@@ -37,6 +37,7 @@ typedef enum {
 typedef struct {
     cbm_userext_t *entries;                  /* heap-allocated array */
     int count;                               /* number of entries */
+    bool follow_links;                       /* "follow_links": true (project or global) */
     cbm_userconfig_source_t *project_source; /* optional owned project snapshot */
     /* Digests of the exact bytes/state consumed by cbm_userconfig_load(). */
     char global_source_sha256[CBM_SHA256_HEX_LEN + 1];

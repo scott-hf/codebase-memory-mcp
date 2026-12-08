@@ -216,6 +216,10 @@ typedef struct {
     int64_t max_file_size;                              /* 0 = no per-file limit */
     const cbm_index_resource_policy_t *resource_policy; /* NULL = no resource limits */
     cbm_index_resource_violation_t *resource_violation; /* optional exact diagnostic */
+    /* Opt-in: follow symlinks / junctions instead of skipping them. Also
+     * enabled by `"follow_links": true` in .codebase-memory.json. Directory
+     * cycles are cut by a canonical-path visited set. */
+    bool follow_links;
 } cbm_discover_opts_t;
 
 typedef enum {

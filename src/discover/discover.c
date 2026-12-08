@@ -16,6 +16,7 @@
 #include "foundation/constants.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "discover/userconfig.h"
 #include "foundation/hash_table.h"
 #include "foundation/limits.h"
 #include "foundation/mem_core.h"
@@ -603,7 +604,61 @@ typedef struct {
     int ignored_cap;
     int ignored_total;
     const discover_tracked_t *tracked;
+    /* follow_links cycle guard: canonical dirs already entered. */
+    char **visited;
+    int visited_count;
+    int visited_cap;
 } file_list_t;
+
+static void visited_free(file_list_t *fl) {
+    for (int i = 0; i < fl->visited_count; i++) {
+        free(fl->visited[i]);
+    }
+    free(fl->visited);
+    fl->visited = NULL;
+    fl->visited_count = fl->visited_cap = 0;
+}
+
+/* Claim a directory for walking. Returns false when its canonical path was
+ * already claimed (cycle / duplicate). Unresolvable paths are refused so a
+ * broken link can never loop. */
+static bool visited_claim(file_list_t *fl, const char *abs_dir) {
+    char canon[CBM_SZ_4K];
+    if (!cbm_canonical_path(abs_dir, canon, sizeof(canon))) {
+        return false;
+    }
+    for (int i = 0; i < fl->visited_count; i++) {
+        if (strcmp(fl->visited[i], canon) == 0) {
+            return false;
+        }
+    }
+    if (fl->visited_count == fl->visited_cap) {
+        int ncap = fl->visited_cap ? fl->visited_cap * 2 : 16;
+        char **grown = realloc(fl->visited, (size_t)ncap * sizeof(*grown));
+        if (!grown) {
+            fl->failed = true;
+            return false;
+        }
+        fl->visited = grown;
+        fl->visited_cap = ncap;
+    }
+    char *copy = strdup(canon);
+    if (!copy) {
+        fl->failed = true;
+        return false;
+    }
+    fl->visited[fl->visited_count++] = copy;
+    return true;
+}
+
+/* follow_links: the option, or the project/global config key. */
+static bool discover_follow_links(const cbm_discover_opts_t *opts) {
+    if (opts && opts->follow_links) {
+        return true;
+    }
+    const cbm_userconfig_t *cfg = cbm_get_user_lang_config();
+    return cfg && cfg->follow_links;
+}
 
 static void file_list_resource_violation(file_list_t *fl, cbm_index_resource_t resource,
                                          uint64_t observed, uint64_t limit) {
@@ -1030,16 +1085,31 @@ static int wide_stat(const char *path, struct stat *st) {
  * root, mirroring the POSIX S_ISLNK skip. *is_symlink reports whether the
  * skip (if any) was specifically the symlink/reparse-point check, as
  * opposed to some other stat failure (permissions, a race with a delete). */
-static int safe_stat(const char *abs_path, struct stat *st, bool *is_symlink) {
+static int safe_stat(const char *abs_path, struct stat *st, bool *is_symlink, bool follow,
+                     bool *followed) {
     *is_symlink = false;
+    if (followed) {
+        *followed = false;
+    }
 #ifdef _WIN32
     wchar_t *wpath = cbm_path_to_wide(abs_path);
     if (wpath) {
         DWORD attr = GetFileAttributesW(wpath);
         free(wpath);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            *is_symlink = true;
-            return CBM_NOT_FOUND;
+            if (!follow) {
+                *is_symlink = true;
+                return CBM_NOT_FOUND;
+            }
+            /* follow_links: opt-in, the walk stats the link target instead. */
+            if (followed) {
+                *followed = true;
+            }
+            if (wide_stat(abs_path, st) != 0) {
+                *is_symlink = true; /* dangling link: skipped, recorded */
+                return CBM_NOT_FOUND;
+            }
+            return 0;
         }
     }
     return wide_stat(abs_path, st);
@@ -1048,8 +1118,17 @@ static int safe_stat(const char *abs_path, struct stat *st, bool *is_symlink) {
         return CBM_NOT_FOUND;
     }
     if (S_ISLNK(st->st_mode)) {
-        *is_symlink = true;
-        return CBM_NOT_FOUND;
+        if (!follow) {
+            *is_symlink = true;
+            return CBM_NOT_FOUND;
+        }
+        if (followed) {
+            *followed = true;
+        }
+        if (stat(abs_path, st) != 0) {
+            *is_symlink = true; /* dangling link: skipped, recorded */
+            return CBM_NOT_FOUND;
+        }
     }
     return 0;
 #endif
@@ -1077,7 +1156,7 @@ static bool dir_lists_exact(const char *dir, const char *name, size_t name_len, 
     }
     struct stat st;
     bool is_symlink = false;
-    return safe_stat(path, &st, &is_symlink) == 0 &&
+    return safe_stat(path, &st, &is_symlink, false, NULL) == 0 &&
            (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
 }
 
@@ -1414,7 +1493,8 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
 
     struct stat st;
     bool is_symlink = false;
-    if (safe_stat(abs_path, &st, &is_symlink) != 0) {
+    bool followed = false;
+    if (safe_stat(abs_path, &st, &is_symlink, discover_follow_links(opts), &followed) != 0) {
         /* A count aborts when it cannot observe an entry, because its caller
          * (auto-index admission) treats an unreliable count as a refusal. A
          * symlink is not that case: it is skipped deliberately, on every walk.
@@ -1432,6 +1512,9 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
     }
 
     if (S_ISDIR(st.st_mode)) {
+        if (followed && !visited_claim(out, abs_path)) {
+            return; /* link cycle or already-walked target */
+        }
         bool config_only = false;
         dir_verdict_t verdict =
             dir_is_cache_tree(abs_path)
@@ -2081,7 +2164,11 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         fl.tracked = &tracked;
     }
     walk_cache_dir_snapshot();
+    if (discover_follow_links(opts)) {
+        (void)visited_claim(&fl, repo_path); /* a link back to the root is a cycle */
+    }
     walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, &fl);
+    visited_free(&fl);
 
     /* Cleanup */
     tracked_free(&tracked);

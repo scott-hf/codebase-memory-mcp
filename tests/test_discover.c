@@ -2781,6 +2781,111 @@ TEST(discover_d_user_override_skips_dep_info_probe) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+/* follow_links: directory link helper (symlink on POSIX, junction on Windows). */
+static bool fl_make_dir_link(const char *link, const char *target) {
+#ifdef _WIN32
+    char cmd[2048], l[1024], t[1024];
+    snprintf(l, sizeof(l), "%s", link);
+    snprintf(t, sizeof(t), "%s", target);
+    for (char *c = l; *c; c++)
+        if (*c == '/')
+            *c = '\\';
+    for (char *c = t; *c; c++)
+        if (*c == '/')
+            *c = '\\';
+    snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >NUL 2>&1", l, t);
+    return system(cmd) == 0;
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+static int fl_count_substr(cbm_file_info_t *files, int count, const char *needle) {
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (strstr(files[i].rel_path, needle))
+            n++;
+    }
+    return n;
+}
+
+TEST(discover_follow_links_off_ignores_dir_link) {
+    char *base = th_mktempdir("cbm_disc_fl_off");
+    ASSERT(base != NULL);
+    char proj[512], ext[512], link[512];
+    snprintf(proj, sizeof(proj), "%s/proj", base);
+    snprintf(ext, sizeof(ext), "%s/ext", base);
+    snprintf(link, sizeof(link), "%s/proj/plug", base);
+    th_write_file(TH_PATH(proj, "main.go"), "package main\n");
+    th_write_file(TH_PATH(ext, "a.go"), "package a\n");
+    if (!fl_make_dir_link(link, ext)) {
+        th_cleanup(base);
+        SKIP_PLATFORM("cannot create directory link");
+    }
+    cbm_discover_opts_t opts = {0};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(proj, &opts, &files, &count), 0);
+    ASSERT_EQ(fl_count_substr(files, count, "plug/"), 0);
+    ASSERT_EQ(fl_count_substr(files, count, "main.go"), 1);
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_follow_links_on_indexes_link_target) {
+    char *base = th_mktempdir("cbm_disc_fl_on");
+    ASSERT(base != NULL);
+    char proj[512], ext[512], link[512];
+    snprintf(proj, sizeof(proj), "%s/proj", base);
+    snprintf(ext, sizeof(ext), "%s/ext", base);
+    snprintf(link, sizeof(link), "%s/proj/plug", base);
+    th_write_file(TH_PATH(proj, "main.go"), "package main\n");
+    th_write_file(TH_PATH(ext, "a.go"), "package a\n");
+    if (!fl_make_dir_link(link, ext)) {
+        th_cleanup(base);
+        SKIP_PLATFORM("cannot create directory link");
+    }
+    cbm_discover_opts_t opts = {.follow_links = true};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(proj, &opts, &files, &count), 0);
+    ASSERT_EQ(fl_count_substr(files, count, "plug/a.go"), 1); /* link-relative path */
+    ASSERT_EQ(fl_count_substr(files, count, "main.go"), 1);
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_follow_links_cycle_terminates) {
+    char *base = th_mktempdir("cbm_disc_fl_cyc");
+    ASSERT(base != NULL);
+    char proj[512], ext[512], link[512], loop[512], back[512];
+    snprintf(proj, sizeof(proj), "%s/proj", base);
+    snprintf(ext, sizeof(ext), "%s/ext", base);
+    snprintf(link, sizeof(link), "%s/proj/plug", base);
+    snprintf(loop, sizeof(loop), "%s/ext/loop", base);
+    snprintf(back, sizeof(back), "%s/ext/back", base);
+    th_write_file(TH_PATH(proj, "main.go"), "package main\n");
+    th_write_file(TH_PATH(ext, "a.go"), "package a\n");
+    bool ok = fl_make_dir_link(link, ext) && fl_make_dir_link(loop, ext) &&
+              fl_make_dir_link(back, proj);
+    if (!ok) {
+        th_cleanup(base);
+        SKIP_PLATFORM("cannot create directory link");
+    }
+    cbm_discover_opts_t opts = {.follow_links = true};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(proj, &opts, &files, &count), 0);
+    ASSERT_EQ(fl_count_substr(files, count, "a.go"), 1);
+    ASSERT_EQ(fl_count_substr(files, count, "main.go"), 1);
+    ASSERT(count == 2);
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    PASS();
+}
+
 SUITE(discover) {
     RUN_TEST(discover_prunes_the_cache_tree);
     /* Directory skip — always */
@@ -2958,4 +3063,9 @@ SUITE(discover) {
 
     /* A symlink must not abort a bounded count (auto-index admission, #1803) */
     RUN_TEST(discover_count_bounded_survives_a_symlink);
+
+    /* follow_links opt-in */
+    RUN_TEST(discover_follow_links_off_ignores_dir_link);
+    RUN_TEST(discover_follow_links_on_indexes_link_target);
+    RUN_TEST(discover_follow_links_cycle_terminates);
 }

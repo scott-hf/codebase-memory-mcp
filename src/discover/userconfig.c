@@ -220,10 +220,14 @@ static CBMLanguage lang_from_string(const char *s) {
  * Returns 0 on success, -1 on alloc failure.
  */
 static int parse_extra_extensions(yyjson_val *root, cbm_userext_t **entries, int *count,
-                                  const char *source_label) {
+                                  const char *source_label, bool *follow_links) {
     if (!yyjson_is_obj(root)) {
         cbm_log_warn("userconfig.bad_root", "file", source_label);
         return 0;
+    }
+    yyjson_val *follow = yyjson_obj_get(root, "follow_links");
+    if (follow && yyjson_is_bool(follow) && follow_links) {
+        *follow_links = yyjson_get_bool(follow); /* later source (project) wins */
     }
 
     yyjson_val *extra = yyjson_obj_get(root, "extra_extensions");
@@ -286,7 +290,7 @@ static int parse_extra_extensions(yyjson_val *root, cbm_userext_t **entries, int
  * Returns 0 on success (or absent file), -1 on alloc failure.
  */
 static int load_config_file(const char *path, cbm_userext_t **entries, int *count,
-                            char source_sha256[CBM_SHA256_HEX_LEN + 1]) {
+                            bool *follow_links, char source_sha256[CBM_SHA256_HEX_LEN + 1]) {
     userconfig_source_digest("missing-or-unreadable", NULL, 0, source_sha256);
     FILE *f = cbm_fopen(path, "rb");
     if (!f) {
@@ -339,7 +343,7 @@ static int load_config_file(const char *path, cbm_userext_t **entries, int *coun
     }
 
     yyjson_val *root = yyjson_doc_get_root(doc);
-    int rc = parse_extra_extensions(root, entries, count, path);
+    int rc = parse_extra_extensions(root, entries, count, path, follow_links);
     yyjson_doc_free(doc);
     return rc;
 }
@@ -347,6 +351,7 @@ static int load_config_file(const char *path, cbm_userext_t **entries, int *coun
 /* Retain the project input before parsing it; never reopen for declarations. */
 static int load_project_source(const char *path, cbm_userconfig_t *cfg, cbm_userext_t **entries,
                                int *count) {
+    bool *follow_links = &cfg->follow_links;
     cbm_userconfig_source_t *source = cfg->project_source;
     source->state = CBM_USERCONFIG_SOURCE_ERROR;
     userconfig_source_digest("read-error", NULL, 0, cfg->project_source_sha256);
@@ -387,7 +392,7 @@ static int load_project_source(const char *path, cbm_userconfig_t *cfg, cbm_user
         cbm_log_warn("userconfig.corrupt_json", "path", path);
         return 0;
     }
-    int rc = parse_extra_extensions(yyjson_doc_get_root(doc), entries, count, path);
+    int rc = parse_extra_extensions(yyjson_doc_get_root(doc), entries, count, path, follow_links);
     yyjson_doc_free(doc);
     return rc;
 }
@@ -425,7 +430,8 @@ static cbm_userconfig_t *userconfig_load(const char *repo_path, bool retain_sour
     char global_path[PATH_BUF_SZ];
     snprintf(global_path, sizeof(global_path), "%s/codebase-memory-mcp/config.json", cfg_fallback);
 
-    if (load_config_file(global_path, &entries, &count, cfg->global_source_sha256) != 0) {
+    if (load_config_file(global_path, &entries, &count, &cfg->follow_links,
+                         cfg->global_source_sha256) != 0) {
         for (int i = 0; i < count; i++) {
             free(entries[i].ext);
         }
@@ -453,7 +459,8 @@ static cbm_userconfig_t *userconfig_load(const char *repo_path, bool retain_sour
                 rc = load_project_source(project_path, cfg, &entries, &count);
             }
         } else {
-            rc = load_config_file(project_path, &entries, &count, cfg->project_source_sha256);
+            rc = load_config_file(project_path, &entries, &count, &cfg->follow_links,
+                                 cfg->project_source_sha256);
         }
         if (rc != 0) {
             /* Free already-allocated entries */
@@ -640,6 +647,11 @@ static cbm_userconfig_snapshot_status_t snapshot_parse(CBMArena *arena, cbm_user
                                                                  : CBM_USERCONFIG_SNAPSHOT_INVALID;
     yyjson_val *extra = NULL;
     cbm_userconfig_snapshot_status_t status = snapshot_extensions(yyjson_doc_get_root(doc), &extra);
+    if (status == CBM_USERCONFIG_SNAPSHOT_OK) {
+        yyjson_val *follow = yyjson_obj_get(yyjson_doc_get_root(doc), "follow_links");
+        if (follow && yyjson_is_bool(follow))
+            cfg->follow_links = yyjson_get_bool(follow);
+    }
     size_t count = extra ? yyjson_obj_size(extra) : 0;
     /* The 64 KiB source cap already bounds count; keep allocation math explicit. */
     if (count > MAX_CONFIG_SIZE || count > SIZE_MAX / sizeof(*cfg->entries))
