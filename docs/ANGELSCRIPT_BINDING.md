@@ -24,7 +24,8 @@ Exe `build/c/codebase-memory-mcp.exe` (HEAD `dc97e8e4`). Input: PrjCruise `Scrip
 sources only (617 files, no `.codebase-memory.json`, no engine). Indexing `Script/` alone yields no AS to C++ edge,
 because no C++ is indexed. Population is every AS to C++ edge (fewer than 200 CALLS, so no sample). Each edge was labelled
 by reading the AS call site and the C++ header (UFUNCTION on the class or a C++ base). Labels: `as_precision.2026-12-14.csv`
-in the WI-2225 artifact dir.
+in the WI-2225 artifact dir. A second, independently written labeller (receiver declaration, AS override check along the
+AS class chain, UFUNCTION in the first C++ class) agrees on all 82 edges and flags all 3 mutated negative controls.
 
 | Edge | Edges | Correct | Precision |
 |---|---|---|---|
