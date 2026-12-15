@@ -12193,6 +12193,42 @@ TEST(extract_cpp_export_macro_enum_recovery_issue1989) {
     PASS();
 }
 
+TEST(extract_cpp_uenum_umeta_does_not_swallow_class_wi2396) {
+    /* FND-03367: UENUM(..) + an enum whose enumerators carry UMETA(DisplayName=..)
+     * sent error recovery over the rest of the file; the class AActor was lost. */
+    CBMFileResult *r = extract("#pragma once\n"
+                               "UENUM(BlueprintType)\n"
+                               "enum class ESpawnScale : uint8\n"
+                               "{\n"
+                               "    // a\n"
+                               "    Override UMETA(DisplayName = \"Override Root\"),\n"
+                               "    Multiply UMETA(DisplayName = \"Multiply\"),\n"
+                               "    Hidden1 UMETA(Hidden),\n"
+                               "};\n"
+                               "UCLASS(BlueprintType, MinimalAPI)\n"
+                               "class AActor : public UObject\n"
+                               "{\n"
+                               "    GENERATED_BODY()\n"
+                               "public:\n"
+                               "    void Foo();\n"
+                               "};\n"
+                               "class AAfter : public UObject\n"
+                               "{\n"
+                               "    UE_DEPRECATED(5.1, \"use Bar\")\n"
+                               "    void Old();\n"
+                               "    void Bar();\n"
+                               "};\n",
+                               CBM_LANG_CPP, "p", "ue_actor.h");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *cls = find_def(r, "AActor");
+    ASSERT_NOT_NULL(cls);
+    ASSERT(cls->end_line > cls->start_line); /* the definition, not the forward declaration */
+    ASSERT_NOT_NULL(find_def(r, "ESpawnScale"));
+    ASSERT_NOT_NULL(find_def(r, "AAfter"));
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_cpp_export_macro_free_function_recovery_issue1989) {
     /* A free function DEFINED with the export macro is lost to an ERROR region
      * on the raw tree (prototypes never mint defs — same as clean code). */
@@ -18014,6 +18050,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_ufunction_macro_decorators);
     RUN_TEST(extract_cpp_ufunction_prototype_defs);
     RUN_TEST(extract_angelscript_decorators_default_event_optional_semicolon);
+    RUN_TEST(extract_cpp_uenum_umeta_does_not_swallow_class_wi2396);
     RUN_TEST(extract_c_crlf_splices_in_macro_comment_and_string_issue1546);
     RUN_TEST(macro_check_reads_no_source_for_regions_outside_functions_issue1735);
     RUN_TEST(macro_check_locates_lines_with_one_table_issue1735);

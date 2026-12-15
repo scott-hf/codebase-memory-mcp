@@ -3477,6 +3477,113 @@ static TSTree *swift_retry_conditional_parse(CBMArena *a, TSParser *parser, TSTr
     return tree;
 }
 
+/* Unreal reflection macros the C++ grammar cannot read (WI-2396, FND-03367).
+ *
+ * `UENUM(BlueprintType)` before an enum whose enumerators carry
+ * `UMETA(DisplayName = "x")`, and `UE_DEPRECATED(5.1, "msg")` between members,
+ * send tree-sitter's error recovery into the rest of the file: every class
+ * after the first such enum (AActor in Actor.h, UObject in Object.h) is lost.
+ * None of these macros names anything the graph needs, so a same-length copy
+ * with each invocation blanked to spaces (newlines kept) parses clean. Offsets
+ * and lines of everything kept are unchanged, so extraction keeps reading the
+ * original source, exactly as the Swift #if mask above does. */
+static const char *const CBM_UE_BLANK_MACROS[] = {"UENUM", "UMETA", "UE_DEPRECATED"};
+enum { CBM_UE_BLANK_MACRO_COUNT = 3 };
+
+/* Blank the macro invocation starting at `pos` (name length `nlen`) in `buf`;
+ * returns false when it is not an invocation or its parenthesis never closes. */
+static bool cbm_ue_blank_invocation(char *buf, int len, int pos, int nlen) {
+    int open = pos + nlen;
+    while (open < len && (buf[open] == ' ' || buf[open] == '\t' || buf[open] == '\r' ||
+                          buf[open] == '\n')) {
+        open++;
+    }
+    if (open >= len || buf[open] != '(') {
+        return false;
+    }
+    int depth = 0;
+    bool in_str = false;
+    int end = -1;
+    for (int i = open; i < len; i++) {
+        char c = buf[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < len) {
+                i++;
+            } else if (c == '"') {
+                in_str = false;
+            }
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '(') {
+            depth++;
+        } else if (c == ')' && --depth == 0) {
+            end = i;
+            break;
+        }
+    }
+    if (end < 0) {
+        return false;
+    }
+    for (int i = pos; i <= end; i++) {
+        if (buf[i] != '\n' && buf[i] != '\r') {
+            buf[i] = ' ';
+        }
+    }
+    return true;
+}
+
+/* A copy of `source` with the macros above blanked, or NULL when none was found. */
+static char *cbm_ue_blank_macros(CBMArena *a, const char *source, int source_len) {
+    char *buf = NULL;
+    for (int i = 0; i < source_len; i++) {
+        if (source[i] != 'U' || (i > 0 && cbm_identifier_char(source[i - 1]))) {
+            continue;
+        }
+        for (int m = 0; m < CBM_UE_BLANK_MACRO_COUNT; m++) {
+            int nlen = (int)strlen(CBM_UE_BLANK_MACROS[m]);
+            if (i + nlen > source_len || strncmp(source + i, CBM_UE_BLANK_MACROS[m], (size_t)nlen) != 0 ||
+                (i + nlen < source_len && cbm_identifier_char(source[i + nlen]))) {
+                continue;
+            }
+            if (!buf) {
+                buf = cbm_arena_strndup(a, source, (size_t)source_len);
+                if (!buf) {
+                    return NULL;
+                }
+            }
+            if (cbm_ue_blank_invocation(buf, source_len, i, nlen)) {
+                break;
+            }
+        }
+    }
+    return buf;
+}
+
+/* Re-parse a C++ file whose first parse has errors with the macros blanked; keep
+ * the re-parse only when its error regions cover no more lines (as for Swift). */
+static TSTree *cpp_retry_ue_macro_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                        CBMLanguage language, const char *source, int source_len,
+                                        TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_CPP || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *masked = cbm_ue_blank_macros(a, source, source_len);
+    if (!masked) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, masked, (uint32_t)source_len, opts);
+    if (retry && swift_error_lines(retry, masked, source_len) <=
+                     swift_error_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
+}
+
 /* Initial block for the per-file traversal scratch arena, chosen by measuring
  * arena_grow on a 14k-file TypeScript tree: it fires on one file in 12,000 at
  * both this size and at 1 MB, and on most files at 256 KB, where the two
@@ -4128,6 +4235,7 @@ static CBMFileResult *extract_file_ex_body(
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
+    tree = cpp_retry_ue_macro_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
