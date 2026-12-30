@@ -30946,7 +30946,7 @@ TEST(pipeline_git_commit_stays_incremental_and_refreshes_branch) {
     th_rmtree(tmp);
 
     ASSERT_EQ(changed_rc, 0);
-    ASSERT_EQ(changed_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(changed_route, CBM_INCREMENTAL_ROUTE_NOOP);
     ASSERT_EQ(changed_branch_matches, 1);
     ASSERT_EQ(stale_branch_matches, 0);
     ASSERT_EQ(git_input_rc, CBM_STORE_OK);
