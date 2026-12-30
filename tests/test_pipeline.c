@@ -30820,7 +30820,7 @@ static int branch_head_match_count(cbm_store_t *store, const char *project, cons
  * then re-index C after an empty commit. Each successful run publishes its
  * run-start HEAD. Construct the final pipeline before moving HEAD to also
  * cover refreshing the snapshot captured by cbm_pipeline_new(). */
-TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
+TEST(pipeline_git_commit_stays_incremental_and_refreshes_branch) {
     if (!git_available()) {
         FAIL("git unavailable");
     }
@@ -30884,11 +30884,15 @@ TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
     cbm_git_context_free(&source_ctx);
     ASSERT_TRUE(strcmp(initial_head, source_head) != 0);
 
+    cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *after_source_change = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
     ASSERT_NOT_NULL(after_source_change);
     int source_rc = cbm_pipeline_run(after_source_change);
+    cbm_incremental_route_t source_route = cbm_pipeline_incremental_test_last_route();
     cbm_pipeline_free(after_source_change);
     ASSERT_EQ(source_rc, 0);
+    /* A commit of an ordinary edit repairs the changed file; it never rebuilds. */
+    ASSERT_EQ(source_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     cbm_store_t *source_store = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(source_store);
     int source_matches = branch_head_match_count(source_store, project, source_head);
@@ -41255,7 +41259,7 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_incremental_tsconfig_alias_change_matches_fresh_full);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     RUN_TEST(pipeline_publication_stamps_full_and_delta_generations);
-    RUN_TEST(pipeline_git_context_change_forces_full_and_refreshes_branch);
+    RUN_TEST(pipeline_git_commit_stays_incremental_and_refreshes_branch);
     RUN_TEST(pipeline_global_extension_config_change_forces_full);
     RUN_TEST(pipeline_publication_never_uses_a_predictable_staging_path);
     RUN_TEST(pipeline_stage_names_never_nest);

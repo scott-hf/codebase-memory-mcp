@@ -493,7 +493,11 @@ static int semantic_manifest_add(semantic_manifest_builder_t *builder, const cha
 
 static void semantic_manifest_git_digest(const cbm_git_context_t *git_ctx,
                                          char out[CBM_SHA256_HEX_LEN + 1]) {
-    static const char domain[] = "cbm-semantic-git-context-v1";
+    /* head_sha/base_sha are deliberately NOT inputs: resolution reads the
+     * working tree, whose content the per-file digests already cover. Hashing
+     * them turned every commit and pull into a full rebuild. The recorded
+     * commit is refreshed in place (cbm_pipeline_refresh_checkout). */
+    static const char domain[] = "cbm-semantic-git-context-v2";
     cbm_sha256_ctx sha;
     cbm_sha256_init(&sha);
     cbm_sha256_update(&sha, domain, sizeof(domain));
@@ -515,8 +519,6 @@ static void semantic_manifest_git_digest(const cbm_git_context_t *git_ctx,
     HASH_GIT_BOOL(root_exists);
     HASH_GIT_STRING(branch);
     HASH_GIT_STRING(branch_slug);
-    HASH_GIT_STRING(head_sha);
-    HASH_GIT_STRING(base_sha);
 #undef HASH_GIT_BOOL
 #undef HASH_GIT_STRING
     uint8_t digest[CBM_SHA256_DIGEST_LEN];
@@ -3765,6 +3767,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             continue;
         }
         if (synthetic) {
+            cbm_log_info("incremental.semantic_input", "input", fresh[i].rel_path);
             decline = "semantic_input_changed";
             goto done;
         }
@@ -5034,6 +5037,9 @@ out:
     free(deleted);
     free_mode_skipped(mode_skipped, mode_skipped_count);
     cbm_store_free_coverage(old_cov, old_cov_count);
+    if (result == 0) {
+        cbm_pipeline_refresh_checkout(p, db_path);
+    }
     return result;
 }
 
@@ -5168,6 +5174,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NOOP);
 #endif
+            cbm_pipeline_refresh_checkout(p, db_path);
             cbm_log_info("incremental.noop", "reason", "semantic_manifest_equal");
             return 0;
         }

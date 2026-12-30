@@ -2144,6 +2144,10 @@ const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeli
 cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *p);
 /* Borrowed checkout identity captured and validated for this pipeline run. */
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
+/* Record the current commit on a generation whose files are already current:
+ * the checkout row and the Branch node/edge properties. Writes only when the
+ * recorded commit differs. */
+void cbm_pipeline_refresh_checkout(const cbm_pipeline_t *p, const char *db_path);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
 /* Record committed graph size (#334 gate axis) from the incremental path,
  * which cannot see the opaque cbm_pipeline struct. Call before the dump. */

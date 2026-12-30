@@ -1700,6 +1700,16 @@ cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *
     return p ? &p->resource_violation : NULL;
 }
 
+void cbm_pipeline_refresh_checkout(const cbm_pipeline_t *p, const char *db_path) {
+    if (!p || p->frozen || !db_path || !p->git_ctx.head_sha) {
+        return;
+    }
+    if (cbm_store_refresh_checkout(db_path, p->project_name, p->git_ctx.head_sha,
+                                   p->git_ctx.base_sha) != CBM_STORE_OK) {
+        cbm_log_warn("pipeline.checkout_refresh_failed", "project", p->project_name);
+    }
+}
+
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p) {
     return p ? p->git_ctx.head_sha : NULL;
 }
@@ -3338,6 +3348,9 @@ static bool live_generation_current(cbm_pipeline_t *p, const cbm_file_hash_t *ba
             cbm_pipeline_incremental_generation_exact(p, store, baseline_manifest, baseline_count);
     }
     cbm_store_close(store);
+    if (current) {
+        cbm_pipeline_refresh_checkout(p, p->live_db_path);
+    }
     return current;
 }
 

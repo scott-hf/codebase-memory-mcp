@@ -5171,6 +5171,54 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
     return CBM_STORE_OK;
 }
 
+int cbm_store_refresh_checkout(const char *db_path, const char *project, const char *head_sha,
+                               const char *base_sha) {
+    cbm_store_t *s = cbm_store_open_path_query(db_path);
+    if (!s) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *stmt = NULL;
+    bool current = false;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT 1 FROM index_checkout WHERE project = ?1 AND "
+                           "indexed_checkout_sha = ?2;",
+                           CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK) {
+        bind_text(stmt, SKIP_ONE, project);
+        bind_text(stmt, ST_COL_2, head_sha);
+        current = sqlite3_step(stmt) == SQLITE_ROW;
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(s);
+    if (current) {
+        return CBM_STORE_OK;
+    }
+    s = cbm_store_open_path(db_path);
+    if (!s) {
+        return CBM_STORE_ERR;
+    }
+    static const char *const updates[] = {
+        "UPDATE nodes SET properties = json_set(properties, '$.head_sha', ?2, '$.base_sha', ?3) "
+        "WHERE project = ?1 AND label = 'Branch';",
+        "UPDATE edges SET properties = json_set(properties, '$.head_sha', ?2, '$.base_sha', ?3) "
+        "WHERE project = ?1 AND type = 'HAS_BRANCH';",
+    };
+    int rc = index_checkout_write(s, project, head_sha);
+    for (size_t i = 0; rc == CBM_STORE_OK && i < sizeof(updates) / sizeof(updates[0]); i++) {
+        stmt = NULL;
+        if (sqlite3_prepare_v2(s->db, updates[i], CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+            rc = CBM_STORE_ERR;
+        } else {
+            bind_text(stmt, SKIP_ONE, project);
+            bind_text(stmt, ST_COL_2, head_sha);
+            bind_text(stmt, ST_COL_2 + SKIP_ONE, base_sha ? base_sha : "");
+            rc = sqlite3_step(stmt) == SQLITE_DONE ? CBM_STORE_OK : CBM_STORE_ERR;
+        }
+        sqlite3_finalize(stmt);
+    }
+    cbm_store_close(s);
+    return rc;
+}
+
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
  * The side table cascades with its authoritative coverage rows. */

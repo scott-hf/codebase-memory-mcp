@@ -1388,6 +1388,50 @@ TEST(watcher_detects_git_commit) {
     PASS();
 }
 
+/* A watched subdirectory with more tracked names than the 4 KiB rev-parse cap
+ * once failed with output_limit on every tick and was never watched. */
+TEST(watcher_large_subdir_listing_is_baselined) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_test_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    if (wt_git(tmpdir, "init -q") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("git init failed");
+    }
+    char sub[300];
+    wt_path(sub, sizeof(sub), tmpdir, "sub");
+    th_mkdir_p(sub);
+    for (int i = 0; i < 150; i++) {
+        char p[400];
+        char name[64];
+        snprintf(name, sizeof(name), "a_rather_long_tracked_file_name_%04d.txt", i);
+        th_write_file(wt_path(p, sizeof(p), sub, name), "hello\n");
+    }
+    wt_git(tmpdir, "add sub");
+    wt_git(tmpdir, "commit -q -m init");
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+
+    cbm_watcher_watch(w, "temp-sub", sub);
+    index_call_count = 0;
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 0);
+
+    char p[400];
+    th_append_file(wt_path(p, sizeof(p), sub, "a_rather_long_tracked_file_name_0000.txt"), "x\n");
+    cbm_watcher_touch(w, "temp-sub");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 1);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_rmtree(tmpdir);
+    PASS();
+}
+
 /* A plain directory that merely SITS UNDER an unrelated repository is not a git
  * project. `git rev-parse --git-dir` walks up, so it answers yes for such a
  * folder, and the watcher then inherited the ancestor's dirty state — which is
@@ -4236,6 +4280,7 @@ SUITE(watcher) {
 
     /* Git change detection */
     RUN_TEST(watcher_detects_git_commit);
+    RUN_TEST(watcher_large_subdir_listing_is_baselined);
     RUN_TEST(watcher_nested_non_git_dir_does_not_inherit_ancestor_dirt);
     RUN_TEST(watcher_monorepo_subdir_ignores_sibling_changes);
     RUN_TEST(watcher_detects_sha256_git_commit);

@@ -96,6 +96,7 @@ typedef struct {
      * decays the retry cadence so "never lost" does not also mean "retried
      * forever". Reset to 0 by any successful reindex. */
     int index_failures;
+    int git_failures; /* consecutive failed git probes; drives backoff */
     /* Hop from root_path up to the repository root ("" when they are the same),
      * from `rev-parse --show-cdup`. Porcelain paths are repository-relative, so
      * the signature needs this to stat them. Resolved once at baseline. */
@@ -591,7 +592,9 @@ static watcher_git_status_t git_tracks_anything_here(cbm_watcher_t *w, project_s
     *tracked_out = false;
     const char *argv[] = {"git", "-C", state->root_path, "ls-files", "-z", "--", ".", NULL};
     watcher_git_output_t output;
-    watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_HEAD_MAX, &output);
+    /* The full listing, not a head-sized cap: any directory with a few KB of
+     * tracked names failed with output_limit and was never baselined. */
+    watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_OUTPUT_MAX, &output);
     if (status != WATCHER_GIT_OK) {
         return status;
     }
@@ -1664,6 +1667,16 @@ static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
     }
 }
 
+/* A git probe that hits its deadline or output limit fails the same way again:
+ * double the wait (capped) instead of re-forking git on every run-loop tick. */
+static void back_off_git_failure(project_state_t *s, int64_t now) {
+    if (s->git_failures < INT_MAX) {
+        s->git_failures++;
+    }
+    int delay_ms = cbm_watcher_index_backoff_ms(s->interval_ms, s->git_failures);
+    s->next_poll_ns = now + ((int64_t)delay_ms * US_PER_MS);
+}
+
 static void poll_project(const char *key, void *val, void *ud) {
     (void)key;
     poll_ctx_t *ctx = ud;
@@ -1712,7 +1725,12 @@ static void poll_project(const char *key, void *val, void *ud) {
 
     /* Initialize baseline on first poll */
     if (!s->baseline_done) {
-        (void)init_baseline(ctx->w, s);
+        if (ctx->now < s->next_poll_ns) {
+            return;
+        }
+        if (!init_baseline(ctx->w, s)) {
+            back_off_git_failure(s, ctx->now);
+        }
         return;
     }
 
@@ -1730,8 +1748,10 @@ static void poll_project(const char *key, void *val, void *ud) {
     /* Check for changes */
     bool changed = false;
     if (!check_changes(ctx->w, s, &changed)) {
+        back_off_git_failure(s, ctx->now);
         return;
     }
+    s->git_failures = 0;
     publish_status(s, true);
     if (!changed) {
         s->next_poll_ns = ctx->now + ((int64_t)s->interval_ms * US_PER_MS);

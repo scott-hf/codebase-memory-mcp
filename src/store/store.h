@@ -1458,4 +1458,8 @@ int cbm_store_exec(cbm_store_t *s, const char *sql);
  * fatal); CBM_STORE_ERR on a genuine write failure. */
 int cbm_store_fts_rebuild(cbm_store_t *s, const char *project, int64_t after_id);
 
+/* Update the recorded commit of a published generation (no reindex). */
+int cbm_store_refresh_checkout(const char *db_path, const char *project, const char *head_sha,
+                               const char *base_sha);
+
 #endif /* CBM_STORE_H */
