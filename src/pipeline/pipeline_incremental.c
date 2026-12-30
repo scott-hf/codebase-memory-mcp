@@ -3970,7 +3970,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 break;
             }
         }
-        if (!fresh_row && probe_files[i].size == 0) {
+        bool emptied = !fresh_row && probe_files[i].size == 0;
+        if (emptied) {
             /* A 0-byte file is never extracted (read status EMPTY), so the
              * probe builds no row for it: its surface is the empty one. Only a
              * file that truly has no content gets this; an unreadable or
@@ -3987,7 +3988,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             why = "missing_surface_row";
             break;
         }
-        why = closure_python_namespace_decline(stored_row->defs_json, fresh_row->defs_json);
+        /* An emptied file declares nothing, like a deleted one: a Python file
+         * loses its namespace (declines), any other language has none. */
+        why = closure_python_namespace_decline(stored_row->defs_json,
+                                               emptied ? NULL : fresh_row->defs_json);
         if (why) {
             break;
         }

@@ -5181,7 +5181,9 @@ int cbm_store_refresh_checkout(const char *db_path, const char *project, const c
     bool current = false;
     if (sqlite3_prepare_v2(s->db,
                            "SELECT 1 FROM index_checkout WHERE project = ?1 AND "
-                           "indexed_checkout_sha = ?2;",
+                           "indexed_checkout_sha = ?2 AND NOT EXISTS (SELECT 1 FROM nodes "
+                           "WHERE project = ?1 AND label = 'Branch' AND "
+                           "json_extract(properties, '$.head_sha') IS NOT ?2);",
                            CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK) {
         bind_text(stmt, SKIP_ONE, project);
         bind_text(stmt, ST_COL_2, head_sha);
